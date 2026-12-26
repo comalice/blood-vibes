@@ -1,0 +1,156 @@
+BLOOD-VIBE — PLAN.txt
+=====================
+Mission: A modern, featherweight UI coding agent / vibe-coding workspace written
+in Blood (blood-lang.org, v0.0.24), targeting Windows 7 Pro x86-64 (BLOOD_CPU=x86-64)
+and Linux x86-64 (dev host), served as a single native binary with an HTMX + SSE
+web UI inspired by OpenWebUI.
+
+1. DOMAIN MODEL (1-to-Many App -> Projects)
+-------------------------------------------
+App (single Blood process + bsqlite database)
+├── Providers          App-wide OpenAI-compatible endpoints (OpenRouter, Ollama,
+│                      LM Studio, custom base_url + api_key + default model).
+├── Global Workflows   ~/.blood-vibe/workflows/*.json (reusable across projects).
+├── Projects [0..N]    First-class records:
+│                      id, name, root_path (cwd jail), default_shell ("cmd.exe"
+│                      on Windows, "sh" on Linux), default_provider_id,
+│                      default_model, created_at, last_opened_at, archived.
+│   ├── Sessions       project_id (nullable for general/no-repo chat), title,
+│   │                  provider_id, model, auto_approve_edits, auto_approve_shell,
+│   │                  created_at, updated_at.
+│   ├── Messages       session_id, role (system|user|assistant|tool), content,
+│   │                  tool_calls_json, tool_call_id, created_at.
+│   ├── Files          Live cwd-jailed view of project.root_path.
+│   └── Project WFs    <root_path>/.agents/workflows/*.json.
+├── Runs Controller    App-wide, runs concurrently across ALL projects:
+│   ├── Jobs           id (UUID v4), project_id, session_id, group_name, argv_json,
+│   │                  cwd, status (running|succeeded|failed|cancelled|interrupted),
+│   │                  exit_code, log_path, wake_prompt, created_at, finished_at.
+│   ├── Workflow Runs  id (UUID v4), project_id, session_id, workflow_name,
+│   │                  definition_json, current_state, context_json, status
+│   │                  (running|awaiting_approval|completed|failed|cancelled),
+│   │                  retries_json, wake_prompt, created_at, updated_at.
+│   ├── Schedules      id, kind (notification|wake), project_id, session_id,
+│   │                  schedule_spec (once ISO/relative or recurring), next_run_ms,
+│   │                  title, message_or_prompt, model_override, active.
+│   └── Alerts         id, project_id, session_id, kind, title, body, read, created_at.
+└── Memory Index       Archived session messages (v1: session history only, no md/wiki),
+                       lexical search (BM25/token scoring in bsqlite), scoped to
+                       current project by default or all projects.
+
+2. UI / UX ARCHITECTURE (HTMX 2 + SSE, Zero Build Step)
+-------------------------------------------------------
+- Served directly by Blood's HTTP server (`pkg/http`) with bundled local
+  `assets/htmx.min.js` and `assets/sse.js` (works offline/LAN on Win7 browsers).
+- Layout: 2-column core + contextual Right Drawer:
+  * Left Rail (collapsible, ~260px):
+    - 5 top-level tabs: [Projects | Chats | Files | Runs | Mem]
+    - Footer: [Alerts badge] [Settings / Providers]
+  * Center Stage:
+    - Top bar: Active Session's Project pill, Provider & Model selector,
+      Auto-Approve toggles (Edits / Shell), quick Workflow launcher.
+    - Message stream: Markdown + code blocks, compact collapsible tool-call pills,
+      inline Diff Approval cards ([Approve] [Reject] — always visible even when
+      auto-approve edits is enabled), inline Workflow Stage Stepper cards.
+    - Composer: Prompt textarea, @file quick-attach, /workflow <name> trigger,
+      Send / Stop buttons.
+  * Contextual Right Drawer (closed by default on small laptop screens):
+    - Opens when inspecting a File, expanding a Diff, viewing a Workflow Run,
+      tailing a Job Log, or managing Schedules & Alerts.
+
+3. CODING TOOLS (Ported from pi-tools)
+--------------------------------------
+Every tool resolves its cwd jail from the session's `project_id` (refusing paths
+outside `project.root_path` and never traversing symlinks out of bounds):
+- `list_files`: recursive BFS, skips hidden/vendor/generated dirs (node_modules,
+  .git, target, dist, build, __pycache__, etc.), mtime-sorted per directory,
+  line counts for text files, 200-entry cap.
+- `read_file`: UTF-8 text or 1-based inclusive line range, 50 KiB cap, optional
+  `include_anchors: true` emitting stable hash-based `ANCHOR§CONTENT` line IDs.
+- `edit_file`: non-overlapping `replace` / `insert_after` / `insert_before` using
+  exact `ANCHOR§CONTENT` coordinates validated against current file contents,
+  generates unified diff, enforces approval gate unless session's
+  `auto_approve_edits` is on, atomic write (temp file + rename).
+- `search_files`: regex search (`pkg/regex`) with optional glob filter & context
+  lines, 30-match / 100 KiB cap, optional `include_anchors: true` sharing exact
+  line anchors with `read_file` and `edit_file`.
+- `run_shell`: runs command via project's default shell (`cmd.exe /C` on Windows,
+  `sh -c` on Linux), pipe-based stdout/stderr capture, timeout, enforces approval
+  gate unless `auto_approve_shell` is on.
+
+4. JOBS, ALERTS & CUSTOM JSON WORKFLOWS
+---------------------------------------
+- Background Jobs (`job_launch`, `job_status`, `job_list`, `job_wait`, `job_stop`):
+  UUID v4 idempotency, stdout/stderr log files under data dir, stop kills active
+  process (Win32 Job Object tree kill on Windows; process group on Linux),
+  optional wake prompt on terminal state.
+- Schedules & Alerts (`schedule_notification`, `schedule_wake`, `list_scheduled`,
+  `cancel_scheduled`): durable SQLite timer loop checking due items, pushing
+  live SSE alerts to UI (and Win32 tray balloon hook on Windows), triggering
+  session wake turns.
+- Custom Workflows (JSON statecharts):
+  Loaded from `<project>/.agents/workflows/*.json` and `~/.blood-vibe/workflows/*.json`,
+  plus a built-in `diagnose-implement-review` preset.
+  JSON schema:
+  {
+    "id": "diagnose-implement-review",
+    "name": "Diagnose -> Implement -> Review",
+    "initial": "diagnose",
+    "states": {
+      "diagnose": {
+        "kind": "agent" | "shell" | "approval" | "terminal",
+        "prompt": "...",          // for agent; supports {{input.task}}, {{stage.output}}
+        "command": "...",         // for shell
+        "max_retries": 1,
+        "on_success": "approve",
+        "on_fail": "failed"
+      },
+      "approve": {
+        "kind": "approval",
+        "on_approve": "implement",
+        "on_reject": "cancelled"
+      }, ...
+    }
+  }
+  Tools: `workflow_launch`, `workflow_status`, `workflow_list`,
+  `workflow_send_event`, `workflow_cancel`.
+
+5. MEMORY SEARCH (v1: Session History Only)
+-------------------------------------------
+- `memory_search(query, scope: project|all, session?, limit?)`: lexical token/BM25
+  search over `messages` table, returning opaque IDs, session/project provenance,
+  timestamps, and bounded snippets.
+- `memory_expand(id, offset?, max_chars?, include_replies?)`: expands a result
+  into bounded historical evidence with paging (`next_offset`).
+
+6. ORDERED BUILD SLICES & SUB-AGENT WORKFLOW
+--------------------------------------------
+Coding sub-agents:
+  - DeepSeek v4.1 Flash (`openrouter/deepseek/deepseek-v4.1-flash`)
+  - Mistral 5 Flash (`openrouter/mistralai/mistral-5-flash`)
+Lead agent (this session):
+  - Splits each slice into clean, self-contained tasks with exact Blood 0.0.24
+    signatures and test expectations.
+  - Reviews all sub-agent diffs, runs `blood test`, `blood check`, `blood lint`,
+    fixes any integration edges, and commits on accept.
+
+Slices:
+  Slice 1 — Foundation: bsqlite schema + migrations, domain models (App, Provider,
+            Project, Session, Message, Job, WorkflowRun, Schedule, Alert),
+            HTTP server shell + static assets (htmx.min.js, sse.js, app.css) +
+            health/layout routes.
+  Slice 2 — Coding Tools: path jail, list_files, hash-based anchors, read_file,
+            unified diff + edit_file (with pending approval queue), search_files,
+            run_shell + unit tests for every tool.
+  Slice 3 — LLM Provider & Agent Loop: OpenAI-compatible HTTP client (OpenRouter
+            + Ollama + custom endpoints), tool-calling loop, approval pausing/resuming,
+            per-session auto-approve toggles, SSE streaming to HTMX chat UI.
+  Slice 4 — HTMX Workspace UI: Full 2-col + Right Drawer UI (5-tab Left Rail:
+            Projects, Chats, Files, Runs, Mem; Settings/Providers modal; inline
+            tool pills, Diff Approval cards, Workflow Stepper cards, @file attach).
+  Slice 5 — Jobs, Alerts, Schedules & JSON Workflows: Background job runner,
+            scheduler loop + SSE alerts, JSON statechart workflow engine + built-in
+            preset + agent tools + Runs UI integration.
+  Slice 6 — Memory Search & Win7 Packaging: memory_search / memory_expand tools +
+            Mem tab, `BLOOD_CPU=x86-64` Windows target check (`--emit ir --target
+            x86_64-pc-windows-msvc`), smoke-test readiness checklist.

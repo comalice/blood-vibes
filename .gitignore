@@ -1,0 +1,9 @@
+.blood/
+target/
+*.db
+*.db-wal
+*.db-shm
+ir-win/
+blood-vibe
+blood_vibe
+blood_vibe.exe
