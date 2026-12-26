@@ -1,0 +1,595 @@
+/// Slice 1A store tests: schema idempotency, the App -> Projects -> Sessions
+/// 1-to-many model, and CRUD for every aggregate.
+namespace blood_vibe.store;
+
+// ---------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------
+
+test "init_schema is idempotent and starts empty" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        init_schema()?
+        assert list_providers()?.len() == 0u64
+        assert list_projects()?.len() == 0u64
+        assert list_sessions()?.len() == 0u64
+        assert list_messages()?.len() == 0u64
+        assert list_jobs()?.len() == 0u64
+        assert list_workflow_runs()?.len() == 0u64
+        assert list_schedules()?.len() == 0u64
+        assert list_alerts()?.len() == 0u64
+        assert list_pending_approvals()?.len() == 0u64
+        assert count_unread_alerts()? == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Projects and sessions (1-to-many)
+// ---------------------------------------------------------------------------
+
+test "projects own many sessions and general chat uses empty project_id" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        let alpha = Project {
+            id: "p-alpha"
+            name: "Alpha"
+            root_path: "/work/alpha"
+            default_shell: "sh"
+            default_provider_id: "prov-1"
+            default_model: "m-a"
+            created_at: 1i64
+            last_opened_at: 0i64
+            archived: 0i64
+        }
+        let beta = Project {
+            id: "p-beta"
+            name: "Beta"
+            root_path: "C:/work/beta"
+            default_shell: "cmd.exe"
+            default_provider_id: ""
+            default_model: ""
+            created_at: 2i64
+            last_opened_at: 0i64
+            archived: 1i64
+        }
+        assert create_project(alpha)? == 1
+        assert create_project(beta)? == 1
+        assert list_projects()?.len() == 2u64
+        assert list_archived_projects(0i64)?.len() == 1u64
+        assert list_archived_projects(1i64)?.len() == 1u64
+
+        assert create_session(Session {
+            id: "s-a1"
+            project_id: "p-alpha"
+            title: "Alpha chat 1"
+            provider_id: "prov-1"
+            model: "m-a"
+            auto_approve_edits: 0i64
+            auto_approve_shell: 0i64
+            created_at: 10i64
+            updated_at: 11i64
+        })? == 1
+        assert create_session(Session {
+            id: "s-a2"
+            project_id: "p-alpha"
+            title: "Alpha chat 2"
+            provider_id: "prov-1"
+            model: "m-a"
+            auto_approve_edits: 1i64
+            auto_approve_shell: 0i64
+            created_at: 12i64
+            updated_at: 13i64
+        })? == 1
+        assert create_session(Session {
+            id: "s-b1"
+            project_id: "p-beta"
+            title: "Beta chat"
+            provider_id: ""
+            model: ""
+            auto_approve_edits: 0i64
+            auto_approve_shell: 1i64
+            created_at: 14i64
+            updated_at: 14i64
+        })? == 1
+        assert create_session(Session {
+            id: "s-general"
+            project_id: ""
+            title: "General"
+            provider_id: ""
+            model: ""
+            auto_approve_edits: 0i64
+            auto_approve_shell: 0i64
+            created_at: 15i64
+            updated_at: 15i64
+        })? == 1
+
+        assert list_sessions_by_project("p-alpha")?.len() == 2u64
+        assert list_sessions_by_project("p-beta")?.len() == 1u64
+        assert list_sessions_by_project("")?.len() == 1u64
+        assert list_sessions()?.len() == 4u64
+
+        assert touch_project_opened("p-alpha", 77i64)? == 1
+        assert get_project("p-alpha")? is .Some(p) && p.last_opened_at == 77
+        assert set_project_archived("p-beta", 0i64)? == 1
+        assert list_archived_projects(0i64)?.len() == 2u64
+
+        assert set_session_auto_approve("s-a2", 0i64, 0i64)? == 1
+        assert get_session("s-a2")? is .Some(s) && s.auto_approve_edits == 0
+        assert touch_session("s-a1", 99i64)? == 1
+        assert get_session("s-a1")? is .Some(s) && s.updated_at == 99
+        assert delete_session("s-b1")? == 1
+        assert list_sessions()?.len() == 3u64
+        assert upsert_session(Session {
+            id: "s-general"
+            project_id: ""
+            title: "General renamed"
+            provider_id: ""
+            model: ""
+            auto_approve_edits: 0i64
+            auto_approve_shell: 0i64
+            created_at: 15i64
+            updated_at: 16i64
+        })? == 1
+        assert get_session("s-general")? is .Some(s) && s.title == "General renamed"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------
+
+test "providers crud and upsert" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        let p1 = Provider {
+            id: "prov-1"
+            name: "OpenRouter"
+            base_url: "https://openrouter.ai/api/v1"
+            api_key: "sk-a"
+            default_model: "m-a"
+            created_at: 100i64
+        }
+        let p2 = Provider {
+            id: "prov-2"
+            name: "Ollama"
+            base_url: "http://localhost:11434/v1"
+            api_key: ""
+            default_model: "llama3"
+            created_at: 200i64
+        }
+        assert create_provider(p1)? == 1
+        assert create_provider(p2)? == 1
+        assert list_providers()?.len() == 2u64
+        assert get_provider("prov-1")? is .Some(found) && found.name == "OpenRouter"
+        assert get_provider("missing")? is .None
+
+        assert upsert_provider(Provider {
+            id: "prov-1"
+            name: "OpenRouter EU"
+            base_url: "https://openrouter.ai/api/v1"
+            api_key: "sk-a"
+            default_model: "m-b"
+            created_at: 100i64
+        })? == 1
+        assert get_provider("prov-1")? is .Some(found) && found.name == "OpenRouter EU" && found.default_model == "m-b"
+
+        assert update_provider(Provider {
+            id: "prov-1"
+            name: "OR"
+            base_url: "u"
+            api_key: "k"
+            default_model: "m"
+            created_at: 101i64
+        })? == 1
+        assert get_provider("prov-1")? is .Some(found) && found.name == "OR" && found.created_at == 101
+
+        assert delete_provider("prov-2")? == 1
+        assert list_providers()?.len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+test "messages are scoped to their session" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        assert create_session(Session {
+            id: "s-1"
+            project_id: "p-1"
+            title: "One"
+            provider_id: ""
+            model: ""
+            auto_approve_edits: 0i64
+            auto_approve_shell: 0i64
+            created_at: 1i64
+            updated_at: 1i64
+        })? == 1
+        assert create_session(Session {
+            id: "s-2"
+            project_id: "p-1"
+            title: "Two"
+            provider_id: ""
+            model: ""
+            auto_approve_edits: 0i64
+            auto_approve_shell: 0i64
+            created_at: 1i64
+            updated_at: 1i64
+        })? == 1
+
+        assert create_message(Message {
+            id: "m-1"
+            session_id: "s-1"
+            role: "user"
+            content: "hi"
+            tool_calls_json: ""
+            tool_call_id: ""
+            created_at: 1i64
+        })? == 1
+        assert create_message(Message {
+            id: "m-2"
+            session_id: "s-1"
+            role: "assistant"
+            content: "hello"
+            tool_calls_json: "[{\"fn\":\"read_file\"}]"
+            tool_call_id: "call-1"
+            created_at: 2i64
+        })? == 1
+        assert create_message(Message {
+            id: "m-3"
+            session_id: "s-2"
+            role: "user"
+            content: "other"
+            tool_calls_json: ""
+            tool_call_id: ""
+            created_at: 3i64
+        })? == 1
+
+        assert list_messages_by_session("s-1")?.len() == 2u64
+        assert list_messages_by_session("s-2")?.len() == 1u64
+        assert list_messages()?.len() == 3u64
+        assert get_message("m-2")? is .Some(m) && m.tool_call_id == "call-1" && m.role == "assistant"
+
+        assert upsert_message(Message {
+            id: "m-1"
+            session_id: "s-1"
+            role: "user"
+            content: "hi there"
+            tool_calls_json: ""
+            tool_call_id: ""
+            created_at: 1i64
+        })? == 1
+        assert get_message("m-1")? is .Some(m) && m.content == "hi there"
+
+        assert delete_messages_by_session("s-1")? == 2
+        assert list_messages()?.len() == 1u64
+        assert delete_message("m-3")? == 1
+        assert list_messages()?.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------
+
+test "jobs track lifecycle status and project counts" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        assert create_project(Project {
+            id: "p-1"
+            name: "One"
+            root_path: "/work"
+            default_shell: "sh"
+            default_provider_id: ""
+            default_model: ""
+            created_at: 1i64
+            last_opened_at: 0i64
+            archived: 0i64
+        })? == 1
+
+        assert create_job(Job {
+            id: "j-1"
+            project_id: "p-1"
+            session_id: "s-1"
+            group_name: "build"
+            argv_json: "[\"make\"]"
+            cwd: "/work"
+            status: "running"
+            exit_code: 0i64
+            log_path: "/tmp/j1.log"
+            wake_prompt: ""
+            created_at: 1i64
+            finished_at: 0i64
+        })? == 1
+        assert create_job(Job {
+            id: "j-2"
+            project_id: "p-1"
+            session_id: "s-1"
+            group_name: "test"
+            argv_json: "[]"
+            cwd: "/work"
+            status: "succeeded"
+            exit_code: 0i64
+            log_path: ""
+            wake_prompt: "wake me"
+            created_at: 2i64
+            finished_at: 9i64
+        })? == 1
+
+        assert list_jobs()?.len() == 2u64
+        assert list_jobs_by_project("p-1")?.len() == 2u64
+        assert list_jobs_by_session("s-1")?.len() == 2u64
+        assert list_jobs_by_status("running")?.len() == 1u64
+
+        let (active, pending) = project_active_counts("p-1")?
+        assert active == 1
+        assert pending == 0
+
+        assert set_job_status("j-1", "failed", 1i64, 50i64)? == 1
+        assert get_job("j-1")? is .Some(j) && j.status == "failed" && j.exit_code == 1 && j.finished_at == 50
+
+        assert upsert_job(Job {
+            id: "j-1"
+            project_id: "p-1"
+            session_id: "s-1"
+            group_name: "build"
+            argv_json: "[]"
+            cwd: "/work"
+            status: "cancelled"
+            exit_code: 0i64
+            log_path: ""
+            wake_prompt: ""
+            created_at: 1i64
+            finished_at: 0i64
+        })? == 1
+        assert get_job("j-1")? is .Some(j) && j.status == "cancelled"
+
+        assert delete_job("j-2")? == 1
+        assert list_jobs()?.len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workflow runs
+// ---------------------------------------------------------------------------
+
+test "workflow runs track state and awaiting approval" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        assert create_workflow_run(WorkflowRun {
+            id: "w-1"
+            project_id: "p-1"
+            session_id: "s-1"
+            workflow_name: "diagnose-implement-review"
+            definition_json: "{\"initial\":\"diagnose\"}"
+            current_state: "diagnose"
+            context_json: "{}"
+            status: "running"
+            retries_json: "{}"
+            wake_prompt: ""
+            created_at: 1i64
+            updated_at: 1i64
+        })? == 1
+        assert create_workflow_run(WorkflowRun {
+            id: "w-2"
+            project_id: "p-1"
+            session_id: "s-1"
+            workflow_name: "diagnose-implement-review"
+            definition_json: "{}"
+            current_state: "approve"
+            context_json: "{\"task\":\"x\"}"
+            status: "awaiting_approval"
+            retries_json: "{}"
+            wake_prompt: ""
+            created_at: 2i64
+            updated_at: 2i64
+        })? == 1
+
+        assert list_workflow_runs()?.len() == 2u64
+        assert list_workflow_runs_by_project("p-1")?.len() == 2u64
+        assert list_workflow_runs_by_session("s-1")?.len() == 2u64
+        assert list_workflow_runs_by_status("awaiting_approval")?.len() == 1u64
+
+        let (active_jobs, pending) = project_active_counts("p-1")?
+        assert active_jobs == 0
+        assert pending == 1
+
+        assert set_workflow_run_status("w-1", "completed", "done", 100i64)? == 1
+        assert get_workflow_run("w-1")? is .Some(w) && w.status == "completed" && w.current_state == "done"
+
+        assert update_workflow_run_context("w-2", "implement", "{\"step\":2}", 101i64)? == 1
+        assert get_workflow_run("w-2")? is .Some(w) && w.current_state == "implement" && w.context_json == "{\"step\":2}"
+
+        assert delete_workflow_run("w-2")? == 1
+        assert list_workflow_runs()?.len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schedules
+// ---------------------------------------------------------------------------
+
+test "schedules crud and active listing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        assert create_schedule(Schedule {
+            id: "sc-1"
+            kind: "wake"
+            project_id: "p-1"
+            session_id: "s-1"
+            schedule_spec: "daily"
+            next_run_ms: 100i64
+            title: "Morning"
+            payload: "summarize"
+            model_override: ""
+            active: 1i64
+        })? == 1
+        assert create_schedule(Schedule {
+            id: "sc-2"
+            kind: "notification"
+            project_id: "p-1"
+            session_id: ""
+            schedule_spec: "30m"
+            next_run_ms: 200i64
+            title: "Reminder"
+            payload: "drink water"
+            model_override: "m-a"
+            active: 0i64
+        })? == 1
+
+        assert list_schedules()?.len() == 2u64
+        assert list_schedules_by_project("p-1")?.len() == 2u64
+        assert list_active_schedules()?.len() == 1u64
+
+        assert set_schedule_active("sc-2", 1i64)? == 1
+        assert list_active_schedules()?.len() == 2u64
+
+        assert set_schedule_next_run("sc-2", 5i64)? == 1
+        assert get_schedule("sc-2")? is .Some(s) && s.next_run_ms == 5
+
+        assert upsert_schedule(Schedule {
+            id: "sc-1"
+            kind: "wake"
+            project_id: "p-1"
+            session_id: "s-1"
+            schedule_spec: "hourly"
+            next_run_ms: 101i64
+            title: "Morning"
+            payload: "summarize"
+            model_override: ""
+            active: 1i64
+        })? == 1
+        assert get_schedule("sc-1")? is .Some(s) && s.schedule_spec == "hourly"
+
+        assert delete_schedule("sc-1")? == 1
+        assert list_schedules()?.len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alerts
+// ---------------------------------------------------------------------------
+
+test "alerts unread count and mark read" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        assert create_alert(Alert {
+            id: "a-1"
+            project_id: "p-1"
+            session_id: "s-1"
+            kind: "job"
+            title: "Build failed"
+            body: "exit 1"
+            is_read: 0i64
+            created_at: 1i64
+        })? == 1
+        assert create_alert(Alert {
+            id: "a-2"
+            project_id: "p-1"
+            session_id: ""
+            kind: "schedule"
+            title: "Reminder"
+            body: "ping"
+            is_read: 0i64
+            created_at: 2i64
+        })? == 1
+        assert create_alert(Alert {
+            id: "a-3"
+            project_id: "p-2"
+            session_id: ""
+            kind: "workflow"
+            title: "Done"
+            body: "ok"
+            is_read: 1i64
+            created_at: 3i64
+        })? == 1
+
+        assert count_unread_alerts()? == 2
+        assert list_unread_alerts()?.len() == 2u64
+        assert list_alerts_by_project("p-1")?.len() == 2u64
+        assert list_alerts()?.len() == 3u64
+
+        assert mark_alert_read("a-1")? == 1
+        assert count_unread_alerts()? == 1
+        assert get_alert("a-1")? is .Some(a) && a.is_read == 1
+
+        assert mark_all_alerts_read()? == 1
+        assert count_unread_alerts()? == 0
+        assert list_unread_alerts()?.len() == 0u64
+
+        assert delete_alert("a-3")? == 1
+        assert list_alerts()?.len() == 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pending approvals
+// ---------------------------------------------------------------------------
+
+test "pending approvals move from pending to approved or rejected" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        assert create_pending_approval(PendingApproval {
+            id: "pa-1"
+            session_id: "s-1"
+            project_id: "p-1"
+            kind: "edit"
+            summary: "Edit store.blood"
+            diff_or_cmd: "--- a/store.blood\n+++ b/store.blood\n"
+            payload_json: "{}"
+            status: "pending"
+            created_at: 1i64
+        })? == 1
+        assert create_pending_approval(PendingApproval {
+            id: "pa-2"
+            session_id: "s-1"
+            project_id: "p-1"
+            kind: "shell"
+            summary: "Run tests"
+            diff_or_cmd: "blood test"
+            payload_json: "{\"argv\":[\"blood\",\"test\"]}"
+            status: "pending"
+            created_at: 2i64
+        })? == 1
+
+        assert list_pending_approvals()?.len() == 2u64
+        assert list_pending_approvals_by_project("p-1")?.len() == 2u64
+        assert list_pending_approvals_by_session("s-1")?.len() == 2u64
+        assert list_pending_approvals_by_status("pending")?.len() == 2u64
+
+        let (active_jobs, pending) = project_active_counts("p-1")?
+        assert active_jobs == 0
+        assert pending == 2
+
+        assert set_pending_approval_status("pa-1", "approved")? == 1
+        assert set_pending_approval_status("pa-2", "rejected")? == 1
+        assert get_pending_approval("pa-1")? is .Some(a) && a.status == "approved"
+        assert get_pending_approval("pa-2")? is .Some(a) && a.status == "rejected"
+        assert list_pending_approvals_by_status("pending")?.len() == 0u64
+        assert list_pending_approvals_by_status("approved")?.len() == 1u64
+        assert list_pending_approvals_by_status("rejected")?.len() == 1u64
+
+        assert upsert_pending_approval(PendingApproval {
+            id: "pa-2"
+            session_id: "s-1"
+            project_id: "p-1"
+            kind: "shell"
+            summary: "Run tests again"
+            diff_or_cmd: "blood test"
+            payload_json: "{}"
+            status: "pending"
+            created_at: 2i64
+        })? == 1
+        assert get_pending_approval("pa-2")? is .Some(a) && a.status == "pending" && a.summary == "Run tests again"
+
+        assert delete_pending_approval("pa-2")? == 1
+        assert list_pending_approvals()?.len() == 1u64
+    }
+}

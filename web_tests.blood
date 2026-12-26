@@ -1,0 +1,58 @@
+namespace blood_vibe
+
+test "escape_html neutralizes XSS delimiters" {
+    assert escape_html("<script>\"&'") == "&lt;script&gt;&quot;&amp;&#39;"
+    assert escape_html("&lt;") == "&amp;lt;"
+}
+
+test "render_shell includes assets, navigation, alerts, and drawer" {
+    let html: str = render_shell("Blood <Vibe>", "projects", "<p>Rail</p>", "<p>Center</p>", 7)
+    assert html.contains("/assets/htmx.min.js")
+    assert html.contains("/assets/sse.js")
+    assert html.contains("/assets/app.css")
+    assert html.contains("hx-get=\"/rail/projects\"")
+    assert html.contains("hx-get=\"/rail/chats\"")
+    assert html.contains("hx-get=\"/rail/files\"")
+    assert html.contains("hx-get=\"/rail/runs\"")
+    assert html.contains("hx-get=\"/rail/memory\"")
+    assert html.contains("Projects")
+    assert html.contains("Chats")
+    assert html.contains("Files")
+    assert html.contains("Runs")
+    assert html.contains("Mem")
+    assert html.contains("id=\"alerts-badge\"")
+    assert html.contains(">7</span>")
+    assert html.contains("id=\"right-drawer\"")
+    assert html.contains("Blood &lt;Vibe&gt;")
+    assert html.contains("<p>Rail</p>")
+    assert html.contains("<p>Center</p>")
+}
+
+test "static_asset_response rejects traversal" {
+    provide { std.sys.MemFs } {
+        let response: http.Response = static_asset_response("../package.blood")
+        assert response.status == 404u16
+    }
+}
+
+test "static_asset_response serves app_css" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.write_text("assets/app.css", "body { color: white; }\n")?
+        let response: http.Response = static_asset_response("app.css")
+        assert response.status == 200u16
+        assert response.content_type == "text/css; charset=utf-8"
+        assert response.body == http.Body.Text("body { color: white; }\n")
+    }
+}
+
+test "health and response helpers use exact content types" {
+    assert render_health_json() == "{\"ok\":true,\"app\":\"blood-vibe\"}"
+    let html: http.Response = html_response(201, "<p>ok</p>")
+    assert html.status == 201u16
+    assert html.content_type == "text/html; charset=utf-8"
+    assert html.body == http.Body.Text("<p>ok</p>")
+    let json: http.Response = json_response(200, render_health_json())
+    assert json.content_type == "application/json; charset=utf-8"
+    assert json.body == http.Body.Text("{\"ok\":true,\"app\":\"blood-vibe\"}")
+}

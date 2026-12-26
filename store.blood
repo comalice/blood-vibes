@@ -1,0 +1,856 @@
+/// Domain models and SQLite store for blood-vibe (Slice 1A).
+///
+/// Architecture: a single App process owns one SQLite database with a
+/// 1-to-many App -> Projects relationship. Projects own Sessions; Sessions own
+/// Messages. App-wide runners own Jobs, WorkflowRuns, Schedules, Alerts and
+/// PendingApprovals.
+///
+/// Every row uses a TEXT primary key (UUID v4 or another opaque string) so the
+/// "general chat" session can use the empty string instead of NULL for
+/// `project_id`. Boolean columns are stored as INTEGER 0/1.
+namespace blood_vibe.store;
+
+// ---------------------------------------------------------------------------
+// Domain models
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, sql.Row)
+pub struct Provider {
+    pub id: str
+    pub name: str
+    pub base_url: str
+    pub api_key: str
+    pub default_model: str
+    pub created_at: i64
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct Project {
+    pub id: str
+    pub name: str
+    pub root_path: str
+    pub default_shell: str
+    pub default_provider_id: str
+    pub default_model: str
+    pub created_at: i64
+    pub last_opened_at: i64
+    pub archived: i64
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct Session {
+    pub id: str
+    pub project_id: str
+    pub title: str
+    pub provider_id: str
+    pub model: str
+    pub auto_approve_edits: i64
+    pub auto_approve_shell: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct Message {
+    pub id: str
+    pub session_id: str
+    pub role: str
+    pub content: str
+    pub tool_calls_json: str
+    pub tool_call_id: str
+    pub created_at: i64
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct Job {
+    pub id: str
+    pub project_id: str
+    pub session_id: str
+    pub group_name: str
+    pub argv_json: str
+    pub cwd: str
+    pub status: str
+    pub exit_code: i64
+    pub log_path: str
+    pub wake_prompt: str
+    pub created_at: i64
+    pub finished_at: i64
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct WorkflowRun {
+    pub id: str
+    pub project_id: str
+    pub session_id: str
+    pub workflow_name: str
+    pub definition_json: str
+    pub current_state: str
+    pub context_json: str
+    pub status: str
+    pub retries_json: str
+    pub wake_prompt: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct Schedule {
+    pub id: str
+    pub kind: str
+    pub project_id: str
+    pub session_id: str
+    pub schedule_spec: str
+    pub next_run_ms: i64
+    pub title: str
+    pub payload: str
+    pub model_override: str
+    pub active: i64
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct Alert {
+    pub id: str
+    pub project_id: str
+    pub session_id: str
+    pub kind: str
+    pub title: str
+    pub body: str
+    pub is_read: i64
+    pub created_at: i64
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct PendingApproval {
+    pub id: str
+    pub session_id: str
+    pub project_id: str
+    pub kind: str
+    pub summary: str
+    pub diff_or_cmd: str
+    pub payload_json: str
+    pub status: str
+    pub created_at: i64
+}
+
+// ---------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------
+
+/// Create every table and index. Safe to call more than once.
+pub fn init_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS providers (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            base_url TEXT NOT NULL DEFAULT '',
+            api_key TEXT NOT NULL DEFAULT '',
+            default_model TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            root_path TEXT NOT NULL DEFAULT '',
+            default_shell TEXT NOT NULL DEFAULT '',
+            default_provider_id TEXT NOT NULL DEFAULT '',
+            default_model TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0,
+            last_opened_at INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            provider_id TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            auto_approve_edits INTEGER NOT NULL DEFAULT 0,
+            auto_approve_shell INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL DEFAULT '',
+            tool_calls_json TEXT NOT NULL DEFAULT '',
+            tool_call_id TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL DEFAULT '',
+            session_id TEXT NOT NULL DEFAULT '',
+            group_name TEXT NOT NULL DEFAULT '',
+            argv_json TEXT NOT NULL DEFAULT '',
+            cwd TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            exit_code INTEGER NOT NULL DEFAULT 0,
+            log_path TEXT NOT NULL DEFAULT '',
+            wake_prompt TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0,
+            finished_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS workflow_runs (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL DEFAULT '',
+            session_id TEXT NOT NULL DEFAULT '',
+            workflow_name TEXT NOT NULL DEFAULT '',
+            definition_json TEXT NOT NULL DEFAULT '',
+            current_state TEXT NOT NULL DEFAULT '',
+            context_json TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            retries_json TEXT NOT NULL DEFAULT '',
+            wake_prompt TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS schedules (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            session_id TEXT NOT NULL DEFAULT '',
+            schedule_spec TEXT NOT NULL DEFAULT '',
+            next_run_ms INTEGER NOT NULL DEFAULT 0,
+            title TEXT NOT NULL DEFAULT '',
+            payload TEXT NOT NULL DEFAULT '',
+            model_override TEXT NOT NULL DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS alerts (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL DEFAULT '',
+            session_id TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL DEFAULT '',
+            is_read INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS pending_approvals (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL DEFAULT '',
+            diff_or_cmd TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
+        CREATE INDEX IF NOT EXISTS idx_jobs_project ON jobs(project_id);
+        CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs(session_id);
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_project ON workflow_runs(project_id);
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_session ON workflow_runs(session_id);
+        CREATE INDEX IF NOT EXISTS idx_alerts_is_read ON alerts(is_read);
+        CREATE INDEX IF NOT EXISTS idx_pending_approvals_status ON pending_approvals(status);
+        CREATE INDEX IF NOT EXISTS idx_schedules_active ON schedules(active, next_run_ms);
+    """)?
+}
+
+// ---------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------
+
+pub fn create_provider(p: Provider) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO providers(id, name, base_url, api_key, default_model, created_at) VALUES(?, ?, ?, ?, ?, ?)",
+        [sql.text(p.id), sql.text(p.name), sql.text(p.base_url), sql.text(p.api_key), sql.text(p.default_model), sql.int(p.created_at)],
+    )?
+}
+
+pub fn upsert_provider(p: Provider) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO providers(id, name, base_url, api_key, default_model, created_at) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, base_url = excluded.base_url, api_key = excluded.api_key, default_model = excluded.default_model, created_at = excluded.created_at",
+        [sql.text(p.id), sql.text(p.name), sql.text(p.base_url), sql.text(p.api_key), sql.text(p.default_model), sql.int(p.created_at)],
+    )?
+}
+
+pub fn get_provider(id: str) -> Option<Provider> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Provider>(
+        "SELECT id, name, base_url, api_key, default_model, created_at FROM providers WHERE id = ?",
+        [sql.text(id)],
+    )?
+}
+
+pub fn list_providers() -> Vec<Provider> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Provider>(
+        "SELECT id, name, base_url, api_key, default_model, created_at FROM providers ORDER BY created_at ASC, id ASC",
+        [],
+    )?
+}
+
+pub fn update_provider(p: Provider) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE providers SET name = ?, base_url = ?, api_key = ?, default_model = ?, created_at = ? WHERE id = ?",
+        [sql.text(p.name), sql.text(p.base_url), sql.text(p.api_key), sql.text(p.default_model), sql.int(p.created_at), sql.text(p.id)],
+    )?
+}
+
+pub fn delete_provider(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM providers WHERE id = ?", [sql.text(id)])?
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+pub fn create_project(p: Project) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO projects(id, name, root_path, default_shell, default_provider_id, default_model, created_at, last_opened_at, archived) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(p.id), sql.text(p.name), sql.text(p.root_path), sql.text(p.default_shell), sql.text(p.default_provider_id), sql.text(p.default_model), sql.int(p.created_at), sql.int(p.last_opened_at), sql.int(p.archived)],
+    )?
+}
+
+pub fn upsert_project(p: Project) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO projects(id, name, root_path, default_shell, default_provider_id, default_model, created_at, last_opened_at, archived) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, root_path = excluded.root_path, default_shell = excluded.default_shell, default_provider_id = excluded.default_provider_id, default_model = excluded.default_model, created_at = excluded.created_at, last_opened_at = excluded.last_opened_at, archived = excluded.archived",
+        [sql.text(p.id), sql.text(p.name), sql.text(p.root_path), sql.text(p.default_shell), sql.text(p.default_provider_id), sql.text(p.default_model), sql.int(p.created_at), sql.int(p.last_opened_at), sql.int(p.archived)],
+    )?
+}
+
+pub fn get_project(id: str) -> Option<Project> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Project>(
+        "SELECT id, name, root_path, default_shell, default_provider_id, default_model, created_at, last_opened_at, archived FROM projects WHERE id = ?",
+        [sql.text(id)],
+    )?
+}
+
+pub fn list_projects() -> Vec<Project> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Project>(
+        "SELECT id, name, root_path, default_shell, default_provider_id, default_model, created_at, last_opened_at, archived FROM projects ORDER BY name ASC, id ASC",
+        [],
+    )?
+}
+
+pub fn list_archived_projects(archived: i64) -> Vec<Project> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Project>(
+        "SELECT id, name, root_path, default_shell, default_provider_id, default_model, created_at, last_opened_at, archived FROM projects WHERE archived = ? ORDER BY name ASC, id ASC",
+        [sql.int(archived)],
+    )?
+}
+
+pub fn update_project(p: Project) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE projects SET name = ?, root_path = ?, default_shell = ?, default_provider_id = ?, default_model = ?, created_at = ?, last_opened_at = ?, archived = ? WHERE id = ?",
+        [sql.text(p.name), sql.text(p.root_path), sql.text(p.default_shell), sql.text(p.default_provider_id), sql.text(p.default_model), sql.int(p.created_at), sql.int(p.last_opened_at), sql.int(p.archived), sql.text(p.id)],
+    )?
+}
+
+pub fn touch_project_opened(id: str, last_opened_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE projects SET last_opened_at = ? WHERE id = ?",
+        [sql.int(last_opened_at), sql.text(id)],
+    )?
+}
+
+pub fn set_project_archived(id: str, archived: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("UPDATE projects SET archived = ? WHERE id = ?", [sql.int(archived), sql.text(id)])?
+}
+
+pub fn delete_project(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM projects WHERE id = ?", [sql.text(id)])?
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+pub fn create_session(s: Session) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO sessions(id, project_id, title, provider_id, model, auto_approve_edits, auto_approve_shell, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(s.id), sql.text(s.project_id), sql.text(s.title), sql.text(s.provider_id), sql.text(s.model), sql.int(s.auto_approve_edits), sql.int(s.auto_approve_shell), sql.int(s.created_at), sql.int(s.updated_at)],
+    )?
+}
+
+pub fn upsert_session(s: Session) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO sessions(id, project_id, title, provider_id, model, auto_approve_edits, auto_approve_shell, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, title = excluded.title, provider_id = excluded.provider_id, model = excluded.model, auto_approve_edits = excluded.auto_approve_edits, auto_approve_shell = excluded.auto_approve_shell, created_at = excluded.created_at, updated_at = excluded.updated_at",
+        [sql.text(s.id), sql.text(s.project_id), sql.text(s.title), sql.text(s.provider_id), sql.text(s.model), sql.int(s.auto_approve_edits), sql.int(s.auto_approve_shell), sql.int(s.created_at), sql.int(s.updated_at)],
+    )?
+}
+
+pub fn get_session(id: str) -> Option<Session> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Session>(
+        "SELECT id, project_id, title, provider_id, model, auto_approve_edits, auto_approve_shell, created_at, updated_at FROM sessions WHERE id = ?",
+        [sql.text(id)],
+    )?
+}
+
+pub fn list_sessions() -> Vec<Session> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Session>(
+        "SELECT id, project_id, title, provider_id, model, auto_approve_edits, auto_approve_shell, created_at, updated_at FROM sessions ORDER BY created_at ASC, id ASC",
+        [],
+    )?
+}
+
+/// Sessions belonging to one project. Pass "" for the general/no-project chat.
+pub fn list_sessions_by_project(project_id: str) -> Vec<Session> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Session>(
+        "SELECT id, project_id, title, provider_id, model, auto_approve_edits, auto_approve_shell, created_at, updated_at FROM sessions WHERE project_id = ? ORDER BY updated_at DESC, id ASC",
+        [sql.text(project_id)],
+    )?
+}
+
+pub fn update_session(s: Session) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE sessions SET project_id = ?, title = ?, provider_id = ?, model = ?, auto_approve_edits = ?, auto_approve_shell = ?, created_at = ?, updated_at = ? WHERE id = ?",
+        [sql.text(s.project_id), sql.text(s.title), sql.text(s.provider_id), sql.text(s.model), sql.int(s.auto_approve_edits), sql.int(s.auto_approve_shell), sql.int(s.created_at), sql.int(s.updated_at), sql.text(s.id)],
+    )?
+}
+
+pub fn set_session_auto_approve(id: str, edits: i64, shell: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE sessions SET auto_approve_edits = ?, auto_approve_shell = ? WHERE id = ?",
+        [sql.int(edits), sql.int(shell), sql.text(id)],
+    )?
+}
+
+pub fn touch_session(id: str, updated_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("UPDATE sessions SET updated_at = ? WHERE id = ?", [sql.int(updated_at), sql.text(id)])?
+}
+
+pub fn delete_session(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM sessions WHERE id = ?", [sql.text(id)])?
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+pub fn create_message(m: Message) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO messages(id, session_id, role, content, tool_calls_json, tool_call_id, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(m.id), sql.text(m.session_id), sql.text(m.role), sql.text(m.content), sql.text(m.tool_calls_json), sql.text(m.tool_call_id), sql.int(m.created_at)],
+    )?
+}
+
+pub fn upsert_message(m: Message) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO messages(id, session_id, role, content, tool_calls_json, tool_call_id, created_at) VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, role = excluded.role, content = excluded.content, tool_calls_json = excluded.tool_calls_json, tool_call_id = excluded.tool_call_id, created_at = excluded.created_at",
+        [sql.text(m.id), sql.text(m.session_id), sql.text(m.role), sql.text(m.content), sql.text(m.tool_calls_json), sql.text(m.tool_call_id), sql.int(m.created_at)],
+    )?
+}
+
+pub fn get_message(id: str) -> Option<Message> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Message>(
+        "SELECT id, session_id, role, content, tool_calls_json, tool_call_id, created_at FROM messages WHERE id = ?",
+        [sql.text(id)],
+    )?
+}
+
+pub fn list_messages() -> Vec<Message> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Message>(
+        "SELECT id, session_id, role, content, tool_calls_json, tool_call_id, created_at FROM messages ORDER BY created_at ASC, id ASC",
+        [],
+    )?
+}
+
+pub fn list_messages_by_session(session_id: str) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Message>(
+        "SELECT id, session_id, role, content, tool_calls_json, tool_call_id, created_at FROM messages WHERE session_id = ? ORDER BY created_at ASC, id ASC",
+        [sql.text(session_id)],
+    )?
+}
+
+pub fn update_message(m: Message) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE messages SET session_id = ?, role = ?, content = ?, tool_calls_json = ?, tool_call_id = ?, created_at = ? WHERE id = ?",
+        [sql.text(m.session_id), sql.text(m.role), sql.text(m.content), sql.text(m.tool_calls_json), sql.text(m.tool_call_id), sql.int(m.created_at), sql.text(m.id)],
+    )?
+}
+
+pub fn delete_message(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM messages WHERE id = ?", [sql.text(id)])?
+}
+
+pub fn delete_messages_by_session(session_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM messages WHERE session_id = ?", [sql.text(session_id)])?
+}
+
+// ---------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------
+
+pub fn create_job(j: Job) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO jobs(id, project_id, session_id, group_name, argv_json, cwd, status, exit_code, log_path, wake_prompt, created_at, finished_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(j.id), sql.text(j.project_id), sql.text(j.session_id), sql.text(j.group_name), sql.text(j.argv_json), sql.text(j.cwd), sql.text(j.status), sql.int(j.exit_code), sql.text(j.log_path), sql.text(j.wake_prompt), sql.int(j.created_at), sql.int(j.finished_at)],
+    )?
+}
+
+pub fn upsert_job(j: Job) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO jobs(id, project_id, session_id, group_name, argv_json, cwd, status, exit_code, log_path, wake_prompt, created_at, finished_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, session_id = excluded.session_id, group_name = excluded.group_name, argv_json = excluded.argv_json, cwd = excluded.cwd, status = excluded.status, exit_code = excluded.exit_code, log_path = excluded.log_path, wake_prompt = excluded.wake_prompt, created_at = excluded.created_at, finished_at = excluded.finished_at",
+        [sql.text(j.id), sql.text(j.project_id), sql.text(j.session_id), sql.text(j.group_name), sql.text(j.argv_json), sql.text(j.cwd), sql.text(j.status), sql.int(j.exit_code), sql.text(j.log_path), sql.text(j.wake_prompt), sql.int(j.created_at), sql.int(j.finished_at)],
+    )?
+}
+
+pub fn get_job(id: str) -> Option<Job> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Job>(
+        "SELECT id, project_id, session_id, group_name, argv_json, cwd, status, exit_code, log_path, wake_prompt, created_at, finished_at FROM jobs WHERE id = ?",
+        [sql.text(id)],
+    )?
+}
+
+pub fn list_jobs() -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Job>(
+        "SELECT id, project_id, session_id, group_name, argv_json, cwd, status, exit_code, log_path, wake_prompt, created_at, finished_at FROM jobs ORDER BY created_at DESC, id ASC",
+        [],
+    )?
+}
+
+pub fn list_jobs_by_project(project_id: str) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Job>(
+        "SELECT id, project_id, session_id, group_name, argv_json, cwd, status, exit_code, log_path, wake_prompt, created_at, finished_at FROM jobs WHERE project_id = ? ORDER BY created_at DESC, id ASC",
+        [sql.text(project_id)],
+    )?
+}
+
+pub fn list_jobs_by_session(session_id: str) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Job>(
+        "SELECT id, project_id, session_id, group_name, argv_json, cwd, status, exit_code, log_path, wake_prompt, created_at, finished_at FROM jobs WHERE session_id = ? ORDER BY created_at DESC, id ASC",
+        [sql.text(session_id)],
+    )?
+}
+
+pub fn list_jobs_by_status(status: str) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Job>(
+        "SELECT id, project_id, session_id, group_name, argv_json, cwd, status, exit_code, log_path, wake_prompt, created_at, finished_at FROM jobs WHERE status = ? ORDER BY created_at DESC, id ASC",
+        [sql.text(status)],
+    )?
+}
+
+pub fn update_job(j: Job) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE jobs SET project_id = ?, session_id = ?, group_name = ?, argv_json = ?, cwd = ?, status = ?, exit_code = ?, log_path = ?, wake_prompt = ?, created_at = ?, finished_at = ? WHERE id = ?",
+        [sql.text(j.project_id), sql.text(j.session_id), sql.text(j.group_name), sql.text(j.argv_json), sql.text(j.cwd), sql.text(j.status), sql.int(j.exit_code), sql.text(j.log_path), sql.text(j.wake_prompt), sql.int(j.created_at), sql.int(j.finished_at), sql.text(j.id)],
+    )?
+}
+
+pub fn set_job_status(id: str, status: str, exit_code: i64, finished_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE jobs SET status = ?, exit_code = ?, finished_at = ? WHERE id = ?",
+        [sql.text(status), sql.int(exit_code), sql.int(finished_at), sql.text(id)],
+    )?
+}
+
+pub fn delete_job(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM jobs WHERE id = ?", [sql.text(id)])?
+}
+
+// ---------------------------------------------------------------------------
+// Workflow runs
+// ---------------------------------------------------------------------------
+
+pub fn create_workflow_run(w: WorkflowRun) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO workflow_runs(id, project_id, session_id, workflow_name, definition_json, current_state, context_json, status, retries_json, wake_prompt, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(w.id), sql.text(w.project_id), sql.text(w.session_id), sql.text(w.workflow_name), sql.text(w.definition_json), sql.text(w.current_state), sql.text(w.context_json), sql.text(w.status), sql.text(w.retries_json), sql.text(w.wake_prompt), sql.int(w.created_at), sql.int(w.updated_at)],
+    )?
+}
+
+pub fn upsert_workflow_run(w: WorkflowRun) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO workflow_runs(id, project_id, session_id, workflow_name, definition_json, current_state, context_json, status, retries_json, wake_prompt, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, session_id = excluded.session_id, workflow_name = excluded.workflow_name, definition_json = excluded.definition_json, current_state = excluded.current_state, context_json = excluded.context_json, status = excluded.status, retries_json = excluded.retries_json, wake_prompt = excluded.wake_prompt, created_at = excluded.created_at, updated_at = excluded.updated_at",
+        [sql.text(w.id), sql.text(w.project_id), sql.text(w.session_id), sql.text(w.workflow_name), sql.text(w.definition_json), sql.text(w.current_state), sql.text(w.context_json), sql.text(w.status), sql.text(w.retries_json), sql.text(w.wake_prompt), sql.int(w.created_at), sql.int(w.updated_at)],
+    )?
+}
+
+pub fn get_workflow_run(id: str) -> Option<WorkflowRun> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<WorkflowRun>(
+        "SELECT id, project_id, session_id, workflow_name, definition_json, current_state, context_json, status, retries_json, wake_prompt, created_at, updated_at FROM workflow_runs WHERE id = ?",
+        [sql.text(id)],
+    )?
+}
+
+pub fn list_workflow_runs() -> Vec<WorkflowRun> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<WorkflowRun>(
+        "SELECT id, project_id, session_id, workflow_name, definition_json, current_state, context_json, status, retries_json, wake_prompt, created_at, updated_at FROM workflow_runs ORDER BY created_at DESC, id ASC",
+        [],
+    )?
+}
+
+pub fn list_workflow_runs_by_project(project_id: str) -> Vec<WorkflowRun> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<WorkflowRun>(
+        "SELECT id, project_id, session_id, workflow_name, definition_json, current_state, context_json, status, retries_json, wake_prompt, created_at, updated_at FROM workflow_runs WHERE project_id = ? ORDER BY created_at DESC, id ASC",
+        [sql.text(project_id)],
+    )?
+}
+
+pub fn list_workflow_runs_by_session(session_id: str) -> Vec<WorkflowRun> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<WorkflowRun>(
+        "SELECT id, project_id, session_id, workflow_name, definition_json, current_state, context_json, status, retries_json, wake_prompt, created_at, updated_at FROM workflow_runs WHERE session_id = ? ORDER BY created_at DESC, id ASC",
+        [sql.text(session_id)],
+    )?
+}
+
+pub fn list_workflow_runs_by_status(status: str) -> Vec<WorkflowRun> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<WorkflowRun>(
+        "SELECT id, project_id, session_id, workflow_name, definition_json, current_state, context_json, status, retries_json, wake_prompt, created_at, updated_at FROM workflow_runs WHERE status = ? ORDER BY created_at DESC, id ASC",
+        [sql.text(status)],
+    )?
+}
+
+pub fn update_workflow_run(w: WorkflowRun) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE workflow_runs SET project_id = ?, session_id = ?, workflow_name = ?, definition_json = ?, current_state = ?, context_json = ?, status = ?, retries_json = ?, wake_prompt = ?, created_at = ?, updated_at = ? WHERE id = ?",
+        [sql.text(w.project_id), sql.text(w.session_id), sql.text(w.workflow_name), sql.text(w.definition_json), sql.text(w.current_state), sql.text(w.context_json), sql.text(w.status), sql.text(w.retries_json), sql.text(w.wake_prompt), sql.int(w.created_at), sql.int(w.updated_at), sql.text(w.id)],
+    )?
+}
+
+pub fn set_workflow_run_status(id: str, status: str, current_state: str, updated_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE workflow_runs SET status = ?, current_state = ?, updated_at = ? WHERE id = ?",
+        [sql.text(status), sql.text(current_state), sql.int(updated_at), sql.text(id)],
+    )?
+}
+
+pub fn update_workflow_run_context(id: str, current_state: str, context_json: str, updated_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE workflow_runs SET current_state = ?, context_json = ?, updated_at = ? WHERE id = ?",
+        [sql.text(current_state), sql.text(context_json), sql.int(updated_at), sql.text(id)],
+    )?
+}
+
+pub fn delete_workflow_run(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM workflow_runs WHERE id = ?", [sql.text(id)])?
+}
+
+// ---------------------------------------------------------------------------
+// Schedules
+// ---------------------------------------------------------------------------
+
+pub fn create_schedule(s: Schedule) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO schedules(id, kind, project_id, session_id, schedule_spec, next_run_ms, title, payload, model_override, active) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(s.id), sql.text(s.kind), sql.text(s.project_id), sql.text(s.session_id), sql.text(s.schedule_spec), sql.int(s.next_run_ms), sql.text(s.title), sql.text(s.payload), sql.text(s.model_override), sql.int(s.active)],
+    )?
+}
+
+pub fn upsert_schedule(s: Schedule) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO schedules(id, kind, project_id, session_id, schedule_spec, next_run_ms, title, payload, model_override, active) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, project_id = excluded.project_id, session_id = excluded.session_id, schedule_spec = excluded.schedule_spec, next_run_ms = excluded.next_run_ms, title = excluded.title, payload = excluded.payload, model_override = excluded.model_override, active = excluded.active",
+        [sql.text(s.id), sql.text(s.kind), sql.text(s.project_id), sql.text(s.session_id), sql.text(s.schedule_spec), sql.int(s.next_run_ms), sql.text(s.title), sql.text(s.payload), sql.text(s.model_override), sql.int(s.active)],
+    )?
+}
+
+pub fn get_schedule(id: str) -> Option<Schedule> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Schedule>(
+        "SELECT id, kind, project_id, session_id, schedule_spec, next_run_ms, title, payload, model_override, active FROM schedules WHERE id = ?",
+        [sql.text(id)],
+    )?
+}
+
+pub fn list_schedules() -> Vec<Schedule> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Schedule>(
+        "SELECT id, kind, project_id, session_id, schedule_spec, next_run_ms, title, payload, model_override, active FROM schedules ORDER BY next_run_ms ASC, id ASC",
+        [],
+    )?
+}
+
+pub fn list_schedules_by_project(project_id: str) -> Vec<Schedule> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Schedule>(
+        "SELECT id, kind, project_id, session_id, schedule_spec, next_run_ms, title, payload, model_override, active FROM schedules WHERE project_id = ? ORDER BY next_run_ms ASC, id ASC",
+        [sql.text(project_id)],
+    )?
+}
+
+pub fn list_active_schedules() -> Vec<Schedule> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Schedule>(
+        "SELECT id, kind, project_id, session_id, schedule_spec, next_run_ms, title, payload, model_override, active FROM schedules WHERE active = 1 ORDER BY next_run_ms ASC, id ASC",
+        [],
+    )?
+}
+
+pub fn update_schedule(s: Schedule) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE schedules SET kind = ?, project_id = ?, session_id = ?, schedule_spec = ?, next_run_ms = ?, title = ?, payload = ?, model_override = ?, active = ? WHERE id = ?",
+        [sql.text(s.kind), sql.text(s.project_id), sql.text(s.session_id), sql.text(s.schedule_spec), sql.int(s.next_run_ms), sql.text(s.title), sql.text(s.payload), sql.text(s.model_override), sql.int(s.active), sql.text(s.id)],
+    )?
+}
+
+pub fn set_schedule_active(id: str, active: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("UPDATE schedules SET active = ? WHERE id = ?", [sql.int(active), sql.text(id)])?
+}
+
+pub fn set_schedule_next_run(id: str, next_run_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("UPDATE schedules SET next_run_ms = ? WHERE id = ?", [sql.int(next_run_ms), sql.text(id)])?
+}
+
+pub fn delete_schedule(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM schedules WHERE id = ?", [sql.text(id)])?
+}
+
+// ---------------------------------------------------------------------------
+// Alerts
+// ---------------------------------------------------------------------------
+
+pub fn create_alert(a: Alert) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO alerts(id, project_id, session_id, kind, title, body, is_read, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(a.id), sql.text(a.project_id), sql.text(a.session_id), sql.text(a.kind), sql.text(a.title), sql.text(a.body), sql.int(a.is_read), sql.int(a.created_at)],
+    )?
+}
+
+pub fn upsert_alert(a: Alert) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO alerts(id, project_id, session_id, kind, title, body, is_read, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, session_id = excluded.session_id, kind = excluded.kind, title = excluded.title, body = excluded.body, is_read = excluded.is_read, created_at = excluded.created_at",
+        [sql.text(a.id), sql.text(a.project_id), sql.text(a.session_id), sql.text(a.kind), sql.text(a.title), sql.text(a.body), sql.int(a.is_read), sql.int(a.created_at)],
+    )?
+}
+
+pub fn get_alert(id: str) -> Option<Alert> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Alert>(
+        "SELECT id, project_id, session_id, kind, title, body, is_read, created_at FROM alerts WHERE id = ?",
+        [sql.text(id)],
+    )?
+}
+
+pub fn list_alerts() -> Vec<Alert> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Alert>(
+        "SELECT id, project_id, session_id, kind, title, body, is_read, created_at FROM alerts ORDER BY created_at DESC, id ASC",
+        [],
+    )?
+}
+
+pub fn list_alerts_by_project(project_id: str) -> Vec<Alert> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Alert>(
+        "SELECT id, project_id, session_id, kind, title, body, is_read, created_at FROM alerts WHERE project_id = ? ORDER BY created_at DESC, id ASC",
+        [sql.text(project_id)],
+    )?
+}
+
+pub fn list_unread_alerts() -> Vec<Alert> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Alert>(
+        "SELECT id, project_id, session_id, kind, title, body, is_read, created_at FROM alerts WHERE is_read = 0 ORDER BY created_at DESC, id ASC",
+        [],
+    )?
+}
+
+pub fn update_alert(a: Alert) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE alerts SET project_id = ?, session_id = ?, kind = ?, title = ?, body = ?, is_read = ?, created_at = ? WHERE id = ?",
+        [sql.text(a.project_id), sql.text(a.session_id), sql.text(a.kind), sql.text(a.title), sql.text(a.body), sql.int(a.is_read), sql.int(a.created_at), sql.text(a.id)],
+    )?
+}
+
+pub fn mark_alert_read(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("UPDATE alerts SET is_read = 1 WHERE id = ?", [sql.text(id)])?
+}
+
+pub fn mark_all_alerts_read() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("UPDATE alerts SET is_read = 1 WHERE is_read = 0", [])?
+}
+
+pub fn delete_alert(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM alerts WHERE id = ?", [sql.text(id)])?
+}
+
+/// Number of unread alerts across the whole app.
+pub fn count_unread_alerts() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM alerts WHERE is_read = 0", [])?
+}
+
+// ---------------------------------------------------------------------------
+// Pending approvals
+// ---------------------------------------------------------------------------
+
+pub fn create_pending_approval(p: PendingApproval) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO pending_approvals(id, session_id, project_id, kind, summary, diff_or_cmd, payload_json, status, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(p.id), sql.text(p.session_id), sql.text(p.project_id), sql.text(p.kind), sql.text(p.summary), sql.text(p.diff_or_cmd), sql.text(p.payload_json), sql.text(p.status), sql.int(p.created_at)],
+    )?
+}
+
+pub fn upsert_pending_approval(p: PendingApproval) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO pending_approvals(id, session_id, project_id, kind, summary, diff_or_cmd, payload_json, status, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, project_id = excluded.project_id, kind = excluded.kind, summary = excluded.summary, diff_or_cmd = excluded.diff_or_cmd, payload_json = excluded.payload_json, status = excluded.status, created_at = excluded.created_at",
+        [sql.text(p.id), sql.text(p.session_id), sql.text(p.project_id), sql.text(p.kind), sql.text(p.summary), sql.text(p.diff_or_cmd), sql.text(p.payload_json), sql.text(p.status), sql.int(p.created_at)],
+    )?
+}
+
+pub fn get_pending_approval(id: str) -> Option<PendingApproval> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<PendingApproval>(
+        "SELECT id, session_id, project_id, kind, summary, diff_or_cmd, payload_json, status, created_at FROM pending_approvals WHERE id = ?",
+        [sql.text(id)],
+    )?
+}
+
+pub fn list_pending_approvals() -> Vec<PendingApproval> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<PendingApproval>(
+        "SELECT id, session_id, project_id, kind, summary, diff_or_cmd, payload_json, status, created_at FROM pending_approvals ORDER BY created_at ASC, id ASC",
+        [],
+    )?
+}
+
+pub fn list_pending_approvals_by_project(project_id: str) -> Vec<PendingApproval> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<PendingApproval>(
+        "SELECT id, session_id, project_id, kind, summary, diff_or_cmd, payload_json, status, created_at FROM pending_approvals WHERE project_id = ? ORDER BY created_at ASC, id ASC",
+        [sql.text(project_id)],
+    )?
+}
+
+pub fn list_pending_approvals_by_session(session_id: str) -> Vec<PendingApproval> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<PendingApproval>(
+        "SELECT id, session_id, project_id, kind, summary, diff_or_cmd, payload_json, status, created_at FROM pending_approvals WHERE session_id = ? ORDER BY created_at ASC, id ASC",
+        [sql.text(session_id)],
+    )?
+}
+
+pub fn list_pending_approvals_by_status(status: str) -> Vec<PendingApproval> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<PendingApproval>(
+        "SELECT id, session_id, project_id, kind, summary, diff_or_cmd, payload_json, status, created_at FROM pending_approvals WHERE status = ? ORDER BY created_at ASC, id ASC",
+        [sql.text(status)],
+    )?
+}
+
+pub fn update_pending_approval(p: PendingApproval) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE pending_approvals SET session_id = ?, project_id = ?, kind = ?, summary = ?, diff_or_cmd = ?, payload_json = ?, status = ?, created_at = ? WHERE id = ?",
+        [sql.text(p.session_id), sql.text(p.project_id), sql.text(p.kind), sql.text(p.summary), sql.text(p.diff_or_cmd), sql.text(p.payload_json), sql.text(p.status), sql.int(p.created_at), sql.text(p.id)],
+    )?
+}
+
+pub fn set_pending_approval_status(id: str, status: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("UPDATE pending_approvals SET status = ? WHERE id = ?", [sql.text(status), sql.text(id)])?
+}
+
+pub fn delete_pending_approval(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM pending_approvals WHERE id = ?", [sql.text(id)])?
+}
+
+// ---------------------------------------------------------------------------
+// Aggregates
+// ---------------------------------------------------------------------------
+
+/// `(active jobs, pending approvals + workflows awaiting approval)` for a project.
+/// Active jobs are those with status `running`; workflows awaiting a decision are
+/// those with status `awaiting_approval`.
+pub fn project_active_counts(project_id: str) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let active_jobs = sql.scalar<i64>(
+        "SELECT count(*) FROM jobs WHERE project_id = ? AND status = 'running'",
+        [sql.text(project_id)],
+    )?
+    let pending = sql.scalar<i64>(
+        "SELECT count(*) FROM pending_approvals WHERE project_id = ? AND status = 'pending'",
+        [sql.text(project_id)],
+    )?
+    let awaiting = sql.scalar<i64>(
+        "SELECT count(*) FROM workflow_runs WHERE project_id = ? AND status = 'awaiting_approval'",
+        [sql.text(project_id)],
+    )?
+    (active_jobs, pending + awaiting)
+}

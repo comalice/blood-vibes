@@ -1,0 +1,150 @@
+namespace blood_vibe
+
+/// Escapes text for an HTML text or quoted-attribute context.
+pub fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+}
+
+priv fn rail_tab(active_tab: str, tab: str, icon: str, label: str, route: str) -> str {
+    let selected: bool = active_tab == tab || active_tab == label
+    let class_name: str = if selected { "rail-tab is-active" } else { "rail-tab" }
+    let current: str = if selected { " aria-current=\"page\"" } else { "" }
+    """
+    <a class="${class_name}" href="${route}" hx-get="${route}" hx-target="#rail-content" hx-swap="innerHTML"${current}>
+        <span class="rail-tab-icon" aria-hidden="true">${icon}</span>
+        <span class="rail-label">${label}</span>
+    </a>
+    """
+}
+
+/// Renders the application document. rail_html and center_html are trusted view fragments.
+pub fn render_shell(title: str, active_tab: str, rail_html: str, center_html: str, unread_alerts: i64) -> str {
+    let safe_title: str = escape_html(title)
+    let projects_tab: str = rail_tab(active_tab, "projects", "▦", "Projects", "/rail/projects")
+    let chats_tab: str = rail_tab(active_tab, "chats", "◌", "Chats", "/rail/chats")
+    let files_tab: str = rail_tab(active_tab, "files", "▤", "Files", "/rail/files")
+    let runs_tab: str = rail_tab(active_tab, "runs", "▶", "Runs", "/rail/runs")
+    let memory_tab: str = rail_tab(active_tab, "memory", "◎", "Mem", "/rail/memory")
+    let alert_class: str = if unread_alerts > 0 { "badge alert-badge has-unread" } else { "badge alert-badge" }
+    """
+    <!doctype html>
+    <html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="color-scheme" content="dark light">
+        <title>${safe_title}</title>
+        <link rel="stylesheet" href="/assets/app.css">
+        <script defer src="/assets/htmx.min.js"></script>
+        <script defer src="/assets/sse.js"></script>
+    </head>
+    <body>
+        <div id="app-shell" class="app-shell">
+            <aside class="left-rail" aria-label="Workspace navigation">
+                <div class="rail-header">
+                    <a class="brand" href="/" aria-label="blood-vibe home">
+                        <span class="brand-mark" aria-hidden="true">b</span>
+                        <span class="brand-copy">blood-vibe</span>
+                    </a>
+                    <button type="button" class="icon-button rail-toggle" title="Toggle left rail" aria-label="Toggle left rail" onclick="document.getElementById('app-shell').classList.toggle('rail-collapsed')">☰</button>
+                </div>
+                <nav class="rail-tabs" aria-label="Workspace sections">
+                    ${projects_tab}
+                    ${chats_tab}
+                    ${files_tab}
+                    ${runs_tab}
+                    ${memory_tab}
+                </nav>
+                <div id="rail-content" class="rail-content">${rail_html}</div>
+                <footer class="rail-footer">
+                    <button type="button" class="button button-ghost" hx-get="/alerts" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
+                        <span class="alerts-text">Alerts</span>
+                        <span id="alerts-badge" class="${alert_class}" aria-label="${unread_alerts} unread alerts">${unread_alerts}</span>
+                    </button>
+                    <button type="button" class="button button-secondary" hx-get="/settings" hx-target="#modal-root">
+                        <span aria-hidden="true">⚙</span><span class="button-label">Settings</span>
+                    </button>
+                </footer>
+            </aside>
+
+            <main id="center-stage" class="center-stage">
+                <header class="top-bar">
+                    <div class="session-context">
+                        <span class="badge project-pill">Project</span>
+                        <span class="topbar-title">Workspace</span>
+                    </div>
+                    <div class="top-bar-actions">
+                        <label class="toggle topbar-optional"><input type="checkbox" name="auto_approve_edits"> Auto-approve edits</label>
+                        <label class="toggle topbar-optional"><input type="checkbox" name="auto_approve_shell"> Auto-approve shell</label>
+                        <button type="button" class="button button-ghost" hx-get="/workflows" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">Workflows</button>
+                    </div>
+                </header>
+                <section id="chat-stream" class="chat-stream" aria-label="Chat stream" aria-live="polite">
+                    <div class="chat-stream-inner">${center_html}</div>
+                </section>
+                <form class="composer" hx-post="/chat" hx-target="#chat-stream" hx-swap="beforeend">
+                    <div class="composer-inner">
+                        <div class="composer-box">
+                            <textarea class="composer-input" name="prompt" aria-label="Message" placeholder="Ask, attach @file, or run /workflow &lt;name&gt;"></textarea>
+                            <div class="composer-toolbar">
+                                <span class="composer-hint">@file to attach · /workflow to run</span>
+                                <div class="composer-actions">
+                                    <button type="button" class="button button-ghost" hx-get="/files/attach" hx-target="#modal-root">@ Attach</button>
+                                    <button type="button" class="button button-danger" hx-post="/chat/stop">Stop</button>
+                                    <button type="submit" class="button button-primary">Send</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </form>
+            </main>
+
+            <button type="button" class="drawer-scrim" aria-label="Close contextual drawer" onclick="document.getElementById('app-shell').classList.remove('drawer-open')"></button>
+            <aside id="right-drawer" class="right-drawer" aria-label="Contextual details">
+                <header class="drawer-header">
+                    <h2 class="drawer-title">Details</h2>
+                    <button id="drawer-close" type="button" class="icon-button" aria-label="Close drawer" onclick="document.getElementById('app-shell').classList.remove('drawer-open')">×</button>
+                </header>
+                <div id="drawer-content" class="drawer-content">
+                    <p class="empty-state">Select a file, diff, workflow run, job log, or alert.</p>
+                </div>
+            </aside>
+        </div>
+        <div id="modal-root"></div>
+    </body>
+    </html>
+    """
+}
+
+pub fn render_health_json() -> str {
+    "{\"ok\":true,\"app\":\"blood-vibe\"}"
+}
+
+/// Serves an exact allowlisted asset name; request paths never reach the filesystem.
+pub fn static_asset_response(path: str) -> http.Response needs { std.sys.Fs } {
+    let content_type: str = if path == "htmx.min.js" || path == "sse.js" {
+        "application/javascript; charset=utf-8"
+    } else if path == "app.css" {
+        "text/css; charset=utf-8"
+    } else {
+        return http.Response.text(404, "Not Found\n")
+    }
+    let disk_path: str = "assets/$path"
+    let body: str = try { std.sys.Fs.read_text(disk_path)? } catch {
+        std.sys.IoError { .. } => return http.Response.text(404, "Not Found\n"),
+        std.Malformed { .. } => return http.Response.text(404, "Not Found\n"),
+    }
+    http.Response.text(200, move body).with_content_type(content_type)
+}
+
+pub fn html_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("text/html; charset=utf-8")
+}
+
+pub fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json; charset=utf-8")
+}
