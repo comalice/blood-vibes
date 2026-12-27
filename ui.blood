@@ -263,6 +263,12 @@ priv fn checked_attr(value: i64) -> str {
     }
 }
 
+/// Renders an accessible inline help button and its contextual explanation.
+pub fn help_tip(explanation: str) -> str {
+    let safe: str = blood_vibe.escape_html(explanation)
+    "<span class=\"help-tip\"><button type=\"button\" class=\"help-tip-btn\" aria-label=\"Help: ${safe}\" title=\"${safe}\" aria-expanded=\"false\" onclick=\"bvToggleHelp(this)\">?</button><span class=\"help-tip-pop\" role=\"tooltip\">${safe}</span></span>"
+}
+
 /// Parses the starting line number for one side of a `@@ -old +new @@` hunk
 /// header. Tokens without a leading sign or with unparsable numbers default to
 /// line 1 so malformed diffs still render.
@@ -444,7 +450,7 @@ pub fn render_project_context(project_id: str) -> str needs { sql.Db } fails { s
     let general_selected: str = if project_id.is_empty() { " selected" } else { "" }
     let out: str = ""
     out.push("<section id=\"project-context\" class=\"project-context-box\" data-project-id=\"${safe_project_id}\" aria-label=\"Project context\">")
-    out.push("<label class=\"eyebrow\" for=\"project-selector\">PROJECT CONTEXT</label>")
+    out.push("<div class=\"eyebrow\"><label for=\"project-selector\">PROJECT CONTEXT</label>${help_tip("Selecting a project lets chats inspect files, run commands, and use project skills in that folder. General has no repository access.")}</div>")
     out.push("<div class=\"project-selector-wrap\">")
     out.push("<span class=\"project-selector-icon\">${context_icon}</span>")
     out.push("<select id=\"project-selector\" class=\"project-selector\" data-value=\"${safe_project_id}\" onchange=\"bvSelectProject(this)\">")
@@ -685,7 +691,7 @@ pub fn render_project_stage(project_id: str) -> str needs { sql.Db, std.sys.Fs }
         out.push("<p class=\"dashboard-description muted\">Chats here have no project folder or repository context.</p>")
     } else {
         out.push("<p class=\"dashboard-root\">${safe_root}</p><span class=\"dashboard-root-status muted\">${root_status}</span>")
-        out.push("<div class=\"dashboard-tags\"><span class=\"tag\">${safe_shell}</span><span class=\"tag\">${safe_default_model}</span></div>")
+        out.push("<div class=\"dashboard-tags\"><span class=\"tag\">Shell: ${safe_shell}</span><span class=\"tag\">Model: ${safe_default_model}</span></div>")
     }
     out.push("</div><div class=\"dashboard-actions\">")
     if !general {
@@ -836,7 +842,7 @@ pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql
     if general {
         out.push("<div class=\"rail-section-title\">Workspace Activity</div>")
     }
-    out.push("<div class=\"rail-section-title\">${if general { "Workflow Templates" } else { "Workflows" }}</div>")
+    out.push("<div class=\"rail-section-title\">${if general { "Workflow Templates" } else { "Workflows" }}${help_tip("Multi-stage automated routines (Diagnose -> Approve -> Implement -> Review). Step advances the workflow by one stage.")}</div>")
     if workflows.is_empty() {
         out.push("<p class=\"empty-state\">No workflows.</p>")
     } else {
@@ -885,7 +891,7 @@ pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql
         out.push("</ul>")
     }
 
-    out.push("<div class=\"rail-section-title\">Jobs</div>")
+    out.push("<div class=\"rail-section-title\">Jobs${help_tip("Background shell commands with captured logs and exit codes.")}</div>")
     if jobs.is_empty() {
         out.push("<p class=\"empty-state\">No jobs.</p>")
     } else {
@@ -909,7 +915,7 @@ pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql
         out.push("</ul>")
     }
 
-    out.push("<div class=\"rail-section-title\">Schedules</div>")
+    out.push("<div class=\"rail-section-title\">Schedules${help_tip("Timed reminders or recurring triggers.")}</div>")
     if schedules.is_empty() {
         out.push("<p class=\"empty-state\">No schedules.</p>")
     } else {
@@ -944,7 +950,7 @@ pub fn render_rail_memory(project_id: str, query: str, all_projects: bool) -> st
     let all_checked: str = if all_projects { "checked".clone() } else { "".clone() }
     let out: str = ""
     out.push("<div class=\"rail-section\">")
-    out.push("<div class=\"rail-section-title\">Memory</div>")
+    out.push("<div class=\"rail-section-title\">Memory${help_tip("Full-text search across past chat messages.")}</div>")
     out.push("<form class=\"rail-search\" hx-get=\"/rail/memory\" hx-target=\"#rail-content\" hx-swap=\"innerHTML\">")
     out.push("<input type=\"hidden\" name=\"project_id\" value=\"${safe_pid}\">")
     out.push("<input class=\"input\" type=\"search\" name=\"q\" value=\"${safe_query}\" placeholder=\"Search memory...\">")
@@ -1193,10 +1199,10 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     if !auto_label.is_empty() {
         out.push("<button type=\"button\" class=\"badge badge-warning\" title=\"Review auto-approve settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\">${auto_label}</button>")
     }
-    out.push("<button type=\"button\" class=\"button button-ghost model-button\" title=\"Session settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\"><span class=\"model-status-dot\"></span><span>${safe_model}</span></button>")
+    out.push("<button type=\"button\" class=\"button button-ghost model-button\" title=\"Session settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\"><span class=\"model-status-dot\"></span><span>Model: ${safe_model}</span></button>")
     out.push("<button type=\"button\" class=\"icon-button\" title=\"Move chat to project\" aria-label=\"Move chat to project\" hx-get=\"/sessions/${safe_id}/move-project\" hx-target=\"#modal-root\">${folder_icon}<span>Move</span></button>")
     out.push("<button type=\"button\" class=\"icon-button\" title=\"Chat settings\" aria-label=\"Chat settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\">${settings_icon}<span>Chat Settings</span></button>")
-    out.push("<button type=\"button\" class=\"button button-secondary chat-workflow-button\" aria-label=\"Workflows\" hx-get=\"/workflows?project_id=${safe_project_id}&session_id=${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">${flow_icon}<span>Workflows</span></button>")
+    out.push("<button type=\"button\" class=\"button button-secondary chat-workflow-button\" aria-label=\"Workflows\" hx-get=\"/workflows?project_id=${safe_project_id}&session_id=${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">${flow_icon}<span>Workflows</span></button>${help_tip("Multi-stage automated routines (Diagnose -> Approve -> Implement -> Review). Step advances the workflow by one stage.")}")
     out.push("</div>")
     out.push("</header>")
 
@@ -1307,7 +1313,7 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     out.push("<div class=\"composer-inner\"><div class=\"composer-box\">")
     out.push("<textarea class=\"composer-input\" name=\"prompt\" aria-label=\"Message\" placeholder=\"Ask anything or describe a change…\" onkeydown=\"if(event.key==='Enter'&amp;&amp;!event.shiftKey&amp;&amp;!event.isComposing){event.preventDefault();if(this.value.trim()){htmx.trigger(this.form,'submit');}}\"></textarea>")
     out.push("<div class=\"composer-toolbar\"><div class=\"composer-tools\">")
-    out.push("<button type=\"button\" class=\"button button-ghost attach-button\" hx-get=\"/files/attach?project_id=${safe_project_id}\" hx-target=\"#modal-root\">${clip_icon}<span>Attach</span></button>")
+    out.push("<button type=\"button\" class=\"button button-ghost attach-button\" hx-get=\"/files/attach?project_id=${safe_project_id}\" hx-target=\"#modal-root\">${clip_icon}<span>Attach</span></button>${help_tip("Inserts @relative/path into your message so the assistant knows which project file you are referring to.")}")
     out.push("<span class=\"composer-hint\">Enter to send <span class=\"composer-hint-sep\">·</span> Shift+Enter for newline</span></div>")
     out.push("<div class=\"composer-actions\"><span class=\"htmx-indicator thinking-indicator\">Thinking…</span>")
     out.push("<button type=\"button\" class=\"button button-secondary stop-button\" onclick=\"htmx.trigger(this.closest('form'), 'htmx:abort')\">${stop_icon}<span>Stop</span></button>")
@@ -1344,7 +1350,7 @@ priv fn render_session_settings_modal_inner(session_id: str, saved: bool) -> str
     let safe_title: str = blood_vibe.escape_html(session.title)
     let archive_action: str = if session.archived != 0i64 { "unarchive".clone() } else { "archive".clone() }
     let archive_label: str = if session.archived != 0i64 { "Unarchive".clone() } else { "Archive".clone() }
-    let close_modal: str = "document.getElementById('modal-root').innerHTML=''"
+    let close_modal: str = "bvCloseModal()"
     let close_icon: str = blood_vibe.icon("x")
     let out: str = ""
     out.push("<div class=\"modal-overlay\">")
@@ -1361,7 +1367,7 @@ priv fn render_session_settings_modal_inner(session_id: str, saved: bool) -> str
     out.push("<span class=\"unsaved-badge\">Unsaved changes</span>")
     out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-ghost\" onclick=\"${close_modal}\">Cancel</button><button type=\"submit\" class=\"button button-small button-primary\">Save Title</button></div>")
     out.push("</form>")
-    out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/sessions/${safe_id}/autotitle\" hx-target=\"#center-stage\" hx-on::after-request=\"${CLOSE_MODAL_ON_SUCCESS}\">Auto-title</button>")
+    out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/sessions/${safe_id}/autotitle\" hx-target=\"#center-stage\" hx-on::after-request=\"${CLOSE_MODAL_ON_SUCCESS}\">Auto-title</button>${help_tip("Uses the Session Title model to read this conversation and generate a short 3-6 word title.")}")
 
     out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Model</div>")
     out.push("<form hx-post=\"/sessions/${safe_id}/model\" hx-target=\"#center-stage\" hx-on::after-request=\"${CLOSE_MODAL_ON_SUCCESS}\">")
@@ -1373,8 +1379,8 @@ priv fn render_session_settings_modal_inner(session_id: str, saved: bool) -> str
     out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Approvals</div>")
     out.push("<form hx-post=\"/sessions/${safe_id}/toggles\" hx-target=\"#center-stage\" hx-on::after-request=\"${CLOSE_MODAL_ON_SUCCESS}\">")
     out.push("<input type=\"hidden\" name=\"toggles_form\" value=\"1\">")
-    out.push("<label class=\"toggle\"><input type=\"checkbox\" name=\"auto_approve_edits\" value=\"1\" ${checked_attr(session.auto_approve_edits)}> Auto-approve edits</label>")
-    out.push("<label class=\"toggle\"><input type=\"checkbox\" name=\"auto_approve_shell\" value=\"1\" ${checked_attr(session.auto_approve_shell)}> Auto-approve shell</label>")
+    out.push("<div><label class=\"toggle\"><input type=\"checkbox\" name=\"auto_approve_edits\" value=\"1\" ${checked_attr(session.auto_approve_edits)}> Auto-approve edits</label>${help_tip("When checked, file edits are written to disk immediately without pausing for a diff approval card.")}</div>")
+    out.push("<div><label class=\"toggle\"><input type=\"checkbox\" name=\"auto_approve_shell\" value=\"1\" ${checked_attr(session.auto_approve_shell)}> Auto-approve shell</label>${help_tip("When checked, shell commands run automatically without asking for confirmation. Leave unchecked unless you trust the task.")}</div>")
     out.push("<span class=\"unsaved-badge\">Unsaved changes</span>")
     out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-ghost\" onclick=\"${close_modal}\">Cancel</button><button type=\"submit\" class=\"button button-small button-primary\">Save Approvals</button></div>")
     out.push("</form>")
@@ -1422,7 +1428,7 @@ priv fn render_project_settings_modal_inner(project_id: str, saved: bool) -> str
     let safe_shell: str = blood_vibe.escape_html(project.default_shell)
     let archive_action: str = if project.archived != 0i64 { "unarchive".clone() } else { "archive".clone() }
     let archive_label: str = if project.archived != 0i64 { "Unarchive".clone() } else { "Archive".clone() }
-    let close_modal: str = "document.getElementById('modal-root').innerHTML=''"
+    let close_modal: str = "bvCloseModal()"
     let close_icon: str = blood_vibe.icon("x")
     let out: str = ""
     out.push("<div class=\"modal-overlay\">")
@@ -1482,7 +1488,7 @@ priv fn render_project_settings_modal_inner(project_id: str, saved: bool) -> str
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-skill-description\">Description</label><input class=\"input\" id=\"project-skill-description\" name=\"description\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-skill-body\">Body</label><textarea class=\"input\" id=\"project-skill-body\" name=\"body\" rows=\"5\"></textarea></div>")
     out.push("<span class=\"unsaved-badge\">Unsaved changes</span>")
-    out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-ghost\" onclick=\"this.closest('details').removeAttribute('open')\">Cancel</button><button type=\"submit\" class=\"button button-small button-primary\">Add Skill</button></div>")
+    out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-ghost\" onclick=\"bvCloseModal()\">Cancel</button><button type=\"submit\" class=\"button button-small button-primary\">Add Skill</button></div>")
     out.push("</form></details>")
     out.push("<div class=\"danger-zone\">")
     out.push("<div class=\"rail-section-title\">Danger Zone</div>")
@@ -1514,7 +1520,7 @@ pub fn render_move_project_modal(session_id: str) -> str needs { sql.Db } fails 
     let default_dir: str = (blood_vibe.store.get_app_setting("default_projects_dir")?) ?? ""
     let safe_default_dir: str = blood_vibe.escape_html(default_dir)
     let safe_id: str = blood_vibe.escape_html(session.id)
-    let close_modal: str = "document.getElementById('modal-root').innerHTML=''"
+    let close_modal: str = "bvCloseModal()"
     let close_icon: str = blood_vibe.icon("x")
     let out: str = ""
     out.push("<div class=\"modal-overlay\">")
@@ -1625,7 +1631,7 @@ pub fn render_attach_file_modal(project_id: str) -> str needs { sql.Db, std.sys.
     let close_icon: str = blood_vibe.icon("x")
     let out: str = "<div class=\"modal-overlay\"><div class=\"modal-card attach-picker\" role=\"dialog\" aria-modal=\"true\">"
     out.push("<div class=\"modal-header\"><h2 class=\"modal-title\">Attach a file</h2>")
-    out.push("<button type=\"button\" class=\"icon-button\" aria-label=\"Close\" onclick=\"document.getElementById('modal-root').innerHTML=''\">${close_icon}<span>Close</span></button></div>")
+    out.push("<button type=\"button\" class=\"icon-button\" aria-label=\"Close\" onclick=\"bvCloseModal()\">${close_icon}<span>Close</span></button></div>")
     out.push("<div class=\"modal-body\">")
     let project: Option<blood_vibe.store.Project> = if project_id.is_empty() {
         .None
@@ -1661,7 +1667,7 @@ pub fn render_attach_file_modal(project_id: str) -> str needs { sql.Db, std.sys.
         }
     }
     out.push("</div>")
-    out.push("<div class=\"modal-footer\"><span class=\"modal-footer-hint\">Esc to close</span><button type=\"button\" class=\"button button-primary\" onclick=\"document.getElementById('modal-root').innerHTML=''\">Close</button></div>")
+    out.push("<div class=\"modal-footer\"><span class=\"modal-footer-hint\">Esc to close</span><button type=\"button\" class=\"button button-primary\" onclick=\"bvCloseModal()\">Close</button></div>")
     out.push("</div></div>")
     out
 }
@@ -1767,7 +1773,7 @@ pub fn render_workflow_drawer(run_id: str) -> str needs { sql.Db } fails { sql.E
             out.push("<div class=\"field\"><span class=\"field-label\">Context</span><pre class=\"code-block\">${safe_context}</pre></div>")
             if active {
                 out.push("<div class=\"card-actions\">")
-                out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/workflows/${safe_id}/step\" hx-target=\"#drawer-content\">Step</button>")
+                out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/workflows/${safe_id}/step\" hx-target=\"#drawer-content\">Step</button>${help_tip("Multi-stage automated routines (Diagnose -> Approve -> Implement -> Review). Step advances the workflow by one stage.")}")
                 if awaiting_approval {
                     out.push("<button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/workflows/${safe_id}/approve\" hx-target=\"#drawer-content\">Approve</button>")
                     out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/workflows/${safe_id}/reject\" hx-target=\"#drawer-content\">Reject</button>")
@@ -1850,7 +1856,7 @@ priv fn render_settings_header(active_tab: str) -> str {
     out.push("<button type=\"button\" class=\"${providers_class}\" hx-get=\"/settings?tab=providers\" hx-target=\"#modal-root\">Providers</button>")
     out.push("<button type=\"button\" class=\"${models_class}\" hx-get=\"/settings?tab=models\" hx-target=\"#modal-root\">Models</button>")
     out.push("<button type=\"button\" class=\"${skills_class}\" hx-get=\"/settings?tab=skills\" hx-target=\"#modal-root\">Skills</button>")
-    out.push("<button type=\"button\" class=\"icon-button\" aria-label=\"Close settings\" onclick=\"document.getElementById('modal-root').innerHTML=''\">${close_icon}<span>Close</span></button>")
+    out.push("<button type=\"button\" class=\"icon-button\" aria-label=\"Close settings\" onclick=\"bvCloseModal()\">${close_icon}<span>Close</span></button>")
     out.push("</div>")
     out.push("</div>")
     out
@@ -1896,7 +1902,8 @@ pub fn render_settings_modal_tab(active_tab: str) -> str needs { sql.Db } fails 
     out.push("<button type=\"button\" class=\"button button-primary\" hx-get=\"/settings/providers/new\" hx-target=\"#provider-form-slot\" hx-swap=\"innerHTML\">${plus_icon}<span>Add New Provider</span></button>")
     out.push("</div>")
 
-    out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Provider Presets</div>")
+    out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Provider Presets${help_tip("Click any preset to pre-fill the provider form below with its OpenAI-compatible URL. Nothing is saved until you click Save Provider.")}</div>")
+    out.push("<p class=\"muted\">Click a preset to pre-fill the form below.</p>")
     out.push("<div style=\"display:flex;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.75rem\">")
     for preset in blood_vibe.providers_catalog.upstream_providers() {
         let safe_pid: str = blood_vibe.escape_html(preset.id)
@@ -1928,11 +1935,11 @@ pub fn render_settings_general_modal_with_saved(saved: bool) -> str needs { sql.
         out.push("<p class=\"saved-notice\">Saved</p>")
     }
     out.push("<form id=\"settings-general-form\" hx-post=\"/settings/general\" hx-target=\"#modal-root\">")
-    out.push("<div class=\"field\"><label class=\"field-label\" for=\"default-projects-dir\">Default Projects Directory</label><input class=\"input\" id=\"default-projects-dir\" name=\"default_projects_dir\" value=\"${safe_default_dir}\" placeholder=\"/home/user/git\"></div>")
+    out.push("<div class=\"field\"><div class=\"field-label\"><label for=\"default-projects-dir\">Default Projects Directory</label>${help_tip("Base folder used to pre-fill the Root Path field when creating a new project.")}</div><input class=\"input\" id=\"default-projects-dir\" name=\"default_projects_dir\" value=\"${safe_default_dir}\" placeholder=\"/home/user/git\"></div>")
     out.push("<span class=\"unsaved-badge\">Unsaved changes</span>")
     out.push("</form>")
     out.push("</div>")
-    out.push("<div class=\"modal-footer\"><span class=\"modal-footer-hint\">Esc to close</span><button type=\"button\" class=\"button button-ghost\" onclick=\"document.getElementById('modal-root').innerHTML=''\">Cancel</button><button type=\"submit\" form=\"settings-general-form\" class=\"button button-primary\">Save Settings</button></div>")
+    out.push("<div class=\"modal-footer\"><span class=\"modal-footer-hint\">Esc to close</span><button type=\"button\" class=\"button button-ghost\" onclick=\"bvCloseModal()\">Cancel</button><button type=\"submit\" form=\"settings-general-form\" class=\"button button-primary\">Save Settings</button></div>")
     out.push("</div>")
     out.push("</div>")
     out
@@ -1946,7 +1953,7 @@ pub fn render_settings_skills_modal() -> str needs { sql.Db, std.sys.Fs } fails 
     out.push("<div class=\"modal-card\" role=\"dialog\" aria-modal=\"true\">")
     out.push(render_settings_header("skills"))
     out.push("<div class=\"modal-body\">")
-    out.push("<div class=\"rail-section-title\">Skills</div>")
+    out.push("<div class=\"rail-section-title\">Skills${help_tip("Reusable instruction blocks appended to the assistant system prompt. Global applies everywhere; Project and Workflow are scoped; (disk) skills come from .agents/skills.")}</div>")
     if skills.is_empty() {
         out.push("<p class=\"empty-state\">No skills configured.</p>")
     } else {
@@ -2004,7 +2011,7 @@ pub fn render_settings_skills_modal() -> str needs { sql.Db, std.sys.Fs } fails 
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"skill-description\">Description</label><input class=\"input\" id=\"skill-description\" name=\"description\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"skill-body\">Body</label><textarea class=\"input\" id=\"skill-body\" name=\"body\" rows=\"6\"></textarea></div>")
     out.push("<span class=\"unsaved-badge\">Unsaved changes</span>")
-    out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-ghost\" onclick=\"this.closest('details').removeAttribute('open')\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Skill</button></div>")
+    out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-ghost\" onclick=\"bvCloseModal()\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Skill</button></div>")
     out.push("</form></details>")
     out.push("</div>")
     out.push("</div>")
@@ -2027,6 +2034,15 @@ pub fn render_settings_models_modal() -> str needs { sql.Db } fails { sql.Error 
     for role in ["chat", "compaction", "summarization", "session_title"] {
         let safe_role: str = blood_vibe.escape_html(role)
         let safe_label: str = blood_vibe.escape_html(model_role_label(role))
+        let role_help: str = if role == "chat" {
+            "Default model used for coding conversations unless overridden on a project or chat."
+        } else if role == "compaction" {
+            "Model used to condense long chat histories when a conversation nears the context limit."
+        } else if role == "summarization" {
+            "Model used to produce short summaries of tool output, runs, or history."
+        } else {
+            "Model used by Auto-title to name chats based on their contents."
+        }
         out.push("<form hx-post=\"/settings/roles\" hx-target=\"#modal-root\">")
         out.push("<input type=\"hidden\" name=\"role\" value=\"${safe_role}\">")
         let sel_prov: str = ""
@@ -2037,11 +2053,11 @@ pub fn render_settings_models_modal() -> str needs { sql.Db } fails { sql.Error 
                 sel_mod = r.model_id.clone()
             }
         }
-        out.push("<div class=\"field\"><label class=\"field-label\">${safe_label}</label>")
+        out.push("<div class=\"field\"><div class=\"field-label\">${safe_label}${help_tip(role_help)}</div>")
         out.push(render_model_picker(providers, models, sel_prov, sel_mod, false))
         out.push("</div>")
         out.push("<span class=\"unsaved-badge\">Unsaved changes</span>")
-        out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-ghost\" onclick=\"document.getElementById('modal-root').innerHTML=''\">Cancel</button><button type=\"submit\" class=\"button button-small button-primary\">Save</button></div>")
+        out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-ghost\" onclick=\"bvCloseModal()\">Cancel</button><button type=\"submit\" class=\"button button-small button-primary\">Save</button></div>")
         out.push("</form>")
     }
 
@@ -2098,7 +2114,7 @@ pub fn render_provider_form(preset_id: str) -> str {
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-url\">Base URL</label><input class=\"input\" id=\"provider-url\" name=\"base_url\" value=\"${safe_url}\" placeholder=\"https://openrouter.ai/api/v1\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-key\">API Key</label><input class=\"input\" id=\"provider-key\" name=\"api_key\" type=\"password\" placeholder=\"${key_placeholder}\"></div>")
     out.push("<span class=\"unsaved-badge\">Unsaved changes</span>")
-    out.push("<div class=\"modal-footer\"><span class=\"modal-footer-hint\">Esc to close</span><button type=\"button\" class=\"button button-ghost\" onclick=\"document.getElementById('provider-form-slot').innerHTML=''\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Provider</button></div>")
+    out.push("<div class=\"modal-footer\"><span class=\"modal-footer-hint\">Esc to close</span><button type=\"button\" class=\"button button-ghost\" onclick=\"bvCloseModal()\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Provider</button></div>")
     out.push("</form>")
     out
 }
@@ -2127,7 +2143,7 @@ pub fn render_model_form() -> str needs { sql.Db } fails { sql.Error } {
     out.push("</datalist></div>")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"model-label\">Label (optional)</label><input class=\"input\" id=\"model-label\" name=\"label\" placeholder=\"Fast chat model\"></div>")
     out.push("<span class=\"unsaved-badge\">Unsaved changes</span>")
-    out.push("<div class=\"modal-footer\"><span class=\"modal-footer-hint\">Esc to close</span><button type=\"button\" class=\"button button-ghost\" onclick=\"document.getElementById('model-form-slot').innerHTML=''\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Model</button></div>")
+    out.push("<div class=\"modal-footer\"><span class=\"modal-footer-hint\">Esc to close</span><button type=\"button\" class=\"button button-ghost\" onclick=\"bvCloseModal()\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Model</button></div>")
     out.push("</form>")
     out
 }
@@ -2150,7 +2166,7 @@ pub fn render_add_project_modal_with_default(default_dir: str) -> str needs { sq
     """
     <div class="modal-overlay">
         <div class="modal-card" role="dialog" aria-modal="true">
-            <div class="modal-header"><h2 class="modal-title">Add Project</h2><button type="button" class="icon-button" aria-label="Close add project" onclick="document.getElementById('modal-root').innerHTML=''">${close_icon}<span>Close</span></button></div>
+            <div class="modal-header"><h2 class="modal-title">Add Project</h2><button type="button" class="icon-button" aria-label="Close add project" onclick="bvCloseModal()">${close_icon}<span>Close</span></button></div>
             <form hx-post="/projects" hx-target="#center-stage" hx-swap="innerHTML" hx-on::after-request="${CLOSE_MODAL_ON_SUCCESS}">
                 <div class="modal-body">
                     <div class="field"><label class="field-label" for="project-name">Name</label><input class="input" id="project-name" name="name" placeholder="My Project"></div>
@@ -2158,7 +2174,7 @@ pub fn render_add_project_modal_with_default(default_dir: str) -> str needs { sq
                     <div class="field"><label class="field-label" for="project-shell">Default Shell</label><input class="input" id="project-shell" name="default_shell" placeholder="cmd.exe (Windows) or sh (Linux)"></div>
                     ${model_field}
                 </div>
-                <div class="modal-footer"><span class="modal-footer-hint">Esc to close</span><button type="button" class="button button-ghost" onclick="document.getElementById('modal-root').innerHTML=''">Cancel</button><button type="submit" class="button button-primary">${plus_icon}<span>Add Project</span></button></div>
+                <div class="modal-footer"><span class="modal-footer-hint">Esc to close</span><button type="button" class="button button-ghost" onclick="bvCloseModal()">Cancel</button><button type="submit" class="button button-primary">${plus_icon}<span>Add Project</span></button></div>
             </form>
         </div>
     </div>

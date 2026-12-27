@@ -196,6 +196,15 @@ test "render_markdown_html supports heading levels and keeps code markers litera
     assert html.contains("<strong>bold</strong>")
 }
 
+test "help_tip renders the accessible inline tooltip and escapes its explanation" {
+    assert help_tip("Why?") == "<span class=\"help-tip\"><button type=\"button\" class=\"help-tip-btn\" aria-label=\"Help: Why?\" title=\"Why?\" aria-expanded=\"false\" onclick=\"bvToggleHelp(this)\">?</button><span class=\"help-tip-pop\" role=\"tooltip\">Why?</span></span>"
+    let html: str = help_tip("Use <project> & \"skills\"")
+    assert html.contains("aria-label=\"Help: Use &lt;project&gt; &amp; &quot;skills&quot;\"")
+    assert html.contains("title=\"Use &lt;project&gt; &amp; &quot;skills&quot;\"")
+    assert html.contains("role=\"tooltip\">Use &lt;project&gt; &amp; &quot;skills&quot;</span>")
+    assert !html.contains("Use <project>")
+}
+
 // ---------------------------------------------------------------------------
 // Left rail fragments
 // ---------------------------------------------------------------------------
@@ -323,10 +332,13 @@ test "render_rail_runs_for scopes honestly to a project or the workspace" {
         let workspace: str = render_rail_runs_for("", "")?
         assert workspace.contains("Workspace Activity")
         assert workspace.contains("Workflow Templates")
+        assert workspace.contains("Multi-stage automated routines (Diagnose -&gt; Approve -&gt; Implement -&gt; Review). Step advances the workflow by one stage.")
         assert workspace.contains("Alpha")
         assert workspace.contains("/drawer/workflow/r-1")
         assert workspace.contains("/drawer/job/j-1")
+        assert workspace.contains("Background shell commands with captured logs and exit codes.")
         assert workspace.contains("Daily digest")
+        assert workspace.contains("Timed reminders or recurring triggers.")
 
         let project: str = render_rail_runs_for("p-1", "")?
         assert !project.contains("Workspace Activity")
@@ -382,6 +394,7 @@ test "render_rail_memory renders the search form and hit cards" {
         assert empty.contains("hx-get=\"/rail/memory\"")
         assert empty.contains("name=\"q\"")
         assert empty.contains("All Projects")
+        assert empty.contains("Full-text search across past chat messages.")
 
         let hits: str = render_rail_memory("p-1", "alpha", false)?
         assert hits.contains("alpha beta gamma")
@@ -398,6 +411,23 @@ test "render_rail_memory renders the search form and hit cards" {
 // Center stage
 // ---------------------------------------------------------------------------
 
+test "project context help and overview tags make repository defaults explicit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let project: blood_vibe.store.Project = make_project("p-1", "Alpha", "/work/alpha")
+        project.default_model = "gpt-4o"
+        assert blood_vibe.store.create_project(project)? == 1
+
+        let context: str = render_project_context("p-1")?
+        assert context.contains("PROJECT CONTEXT")
+        assert context.contains("Selecting a project lets chats inspect files, run commands, and use project skills in that folder. General has no repository access.")
+
+        let html: str = render_project_stage("p-1")?
+        assert html.contains("<span class=\"tag\">Shell: sh</span>")
+        assert html.contains("<span class=\"tag\">Model: gpt-4o</span>")
+    }
+}
+
 test "render_session_stage renders toggles, messages, inline approval, and composer" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         blood_vibe.store.init_schema()?
@@ -412,6 +442,9 @@ test "render_session_stage renders toggles, messages, inline approval, and compo
         assert !html.contains("id=\"center-stage\"")
         assert html.contains("breadcrumb")
         assert html.contains("Alpha")
+        assert html.contains("<span>Model: gpt-4o</span>")
+        assert html.contains("Inserts @relative/path into your message so the assistant knows which project file you are referring to.")
+        assert html.contains("Multi-stage automated routines (Diagnose -&gt; Approve -&gt; Implement -&gt; Review). Step advances the workflow by one stage.")
         assert html.contains("hi there")
         assert html.contains("tool-pill")
         assert html.contains("hx-get=\"/sessions/s-1/settings\"")
@@ -437,6 +470,11 @@ test "render_session_stage renders toggles, messages, inline approval, and compo
         assert settings_html.contains("hx-post=\"/sessions/s-1/toggles\"")
         assert settings_html.contains("name=\"auto_approve_edits\"")
         assert settings_html.contains("name=\"auto_approve_shell\"")
+        assert settings_html.contains("When checked, file edits are written to disk immediately without pausing for a diff approval card.")
+        assert settings_html.contains("When checked, shell commands run automatically without asking for confirmation. Leave unchecked unless you trust the task.")
+        assert settings_html.contains("Uses the Session Title model to read this conversation and generate a short 3-6 word title.")
+        assert settings_html.contains("onclick=\"bvCloseModal()\"")
+        assert settings_html.contains("onclick=\"bvCloseModal()\">Cancel</button>")
         assert settings_html.contains(">Save Approvals</button>")
         assert settings_html.contains(">Save Title</button>")
         assert settings_html.contains(">Save Model</button>")
@@ -610,6 +648,7 @@ test "render_workflow_drawer shows only controls valid for the run status" {
         assert running.contains("drawer-subheader")
         assert !running.contains("drawer-header")
         assert running.contains("hx-post=\"/workflows/r-1/step\"")
+        assert running.contains("Multi-stage automated routines (Diagnose -&gt; Approve -&gt; Implement -&gt; Review). Step advances the workflow by one stage.")
         assert running.contains("hx-post=\"/workflows/r-1/cancel\"")
         assert !running.contains("hx-post=\"/workflows/r-1/approve\"")
         assert !running.contains("hx-post=\"/workflows/r-1/reject\"")
@@ -680,6 +719,8 @@ test "render_settings_modal providers tab masks keys and is divorced from models
         assert html.contains("hx-get=\"/settings/providers/new\"")
         assert html.contains("Add New Provider")
         assert html.contains("Provider Presets")
+        assert html.contains("Click any preset to pre-fill the provider form below with its OpenAI-compatible URL. Nothing is saved until you click Save Provider.")
+        assert html.contains("Click a preset to pre-fill the form below.")
         assert !html.contains("Upstream Presets")
         assert html.contains("hx-get=\"/settings/providers/new?preset=openrouter\"")
 
@@ -715,6 +756,10 @@ test "render_settings_models_modal renders roles, registered models, and the mod
         assert html.contains("Compaction")
         assert html.contains("Summarization")
         assert html.contains("Session Title")
+        assert html.contains("Default model used for coding conversations unless overridden on a project or chat.")
+        assert html.contains("Model used to condense long chat histories when a conversation nears the context limit.")
+        assert html.contains("Model used to produce short summaries of tool output, runs, or history.")
+        assert html.contains("Model used by Auto-title to name chats based on their contents.")
         assert html.contains("hx-post=\"/settings/roles\"")
         assert html.contains("data-autosubmit=\"false\"")
         assert !html.contains("data-autosubmit=\"true\"")
@@ -759,6 +804,7 @@ test "render_add_project_modal closes and refreshes the projects rail" {
         let html: str = render_add_project_modal()?
         assert html.contains("hx-post=\"/projects\"")
         assert html.contains("class=\"modal-card\" role=\"dialog\" aria-modal=\"true\"")
+        assert html.contains("onclick=\"bvCloseModal()\"")
         assert html.contains("hx-on::after-request=\"if(event.detail.successful){document.getElementById('modal-root').innerHTML='';}\"")
         assert !html.contains("hx-on::after-request=\"document.getElementById('modal-root').innerHTML=''\"")
         assert html.contains("name=\"root_path\" value=\"\"")
@@ -832,6 +878,7 @@ test "render_settings_general_modal saves a default directory and shows all four
         let html: str = render_settings_general_modal()?
         assert html.contains("hx-post=\"/settings/general\" hx-target=\"#modal-root\"")
         assert html.contains("name=\"default_projects_dir\" value=\"/work/projects\"")
+        assert html.contains("Base folder used to pre-fill the Root Path field when creating a new project.")
         assert html.contains("placeholder=\"/home/user/git\"")
         assert html.contains("Save Settings")
         assert html.contains("hx-get=\"/settings?tab=general\" hx-target=\"#modal-root\"")
@@ -864,6 +911,7 @@ test "render_settings_skills_modal lists scoped skills and provides the add form
         assert html.contains("Global Skill")
         assert html.contains("Project Skill")
         assert html.contains("Workflow Skill")
+        assert html.contains("Reusable instruction blocks appended to the assistant system prompt. Global applies everywhere; Project and Workflow are scoped; (disk) skills come from .agents/skills.")
         assert html.contains("Skill description")
         assert html.contains("hx-post=\"/skills/skill-global/toggle\" hx-target=\"#modal-root\">Disable</button>")
         assert html.contains("hx-post=\"/skills/skill-project/toggle\" hx-target=\"#modal-root\">Enable</button>")

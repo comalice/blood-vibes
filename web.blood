@@ -147,7 +147,7 @@ pub fn render_shell(
                         <span class="brand-mark" aria-hidden="true">${terminal_icon}</span>
                         <span class="brand-copy">blood-vibe</span>
                     </a>
-                    <button type="button" class="icon-button rail-toggle" title="Collapse sidebar" aria-label="Collapse sidebar" onclick="bvToggleRail()">${panel_icon}<span class="button-label">Hide</span></button>
+                    <button type="button" class="icon-button rail-toggle" title="Hide sidebar" aria-label="Hide sidebar" onclick="bvToggleRail()">${panel_icon}<span class="button-label">Hide</span></button>
                 </div>
                 ${project_context_html}
                 <nav class="rail-tabs" aria-label="Workspace sections">
@@ -160,14 +160,14 @@ pub fn render_shell(
                 <footer class="rail-footer">
                     <div class="workspace-status-row">
                         <span class="eyebrow workspace-status"><span class="workspace-status-dot"></span>WORKSPACE</span>
-                        <button id="theme-toggle" type="button" class="icon-button theme-toggle" title="Theme Toggle" aria-label="Use light theme" onclick="bvToggleTheme()">${sun_icon}<span class="button-label" id="theme-toggle-label">Light</span></button>
+                        <button id="theme-toggle" type="button" class="icon-button theme-toggle" title="Light Mode" aria-label="Light Mode" onclick="bvToggleTheme()">${sun_icon}<span class="button-label" id="theme-toggle-label">Light Mode</span></button>
                     </div>
                     <div class="rail-footer-actions">
-                        <button type="button" class="rail-footer-button" aria-label="Workspace inbox" hx-get="/alerts" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
-                            ${bell_icon}<span class="alerts-text">Inbox</span><span id="alerts-badge" class="${alert_class}" aria-label="${unread_alerts} unread alerts">${unread_alerts}</span>
+                        <button type="button" class="rail-footer-button" aria-label="Workspace alerts" hx-get="/alerts" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
+                            ${bell_icon}<span class="alerts-text">Alerts</span><span id="alerts-badge" class="${alert_class}" aria-label="${unread_alerts} unread alerts">${unread_alerts}</span>
                         </button>
-                        <button type="button" class="rail-footer-button" aria-label="Workspace activity" hx-get="/workflows" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
-                            ${runs_icon}<span class="alerts-text">Activity</span>
+                        <button type="button" class="rail-footer-button" aria-label="All workspace runs" hx-get="/workflows" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
+                            ${runs_icon}<span class="alerts-text">All Runs</span>
                         </button>
                         <button type="button" class="icon-button" title="Workspace settings" aria-label="Workspace settings" hx-get="/settings" hx-target="#modal-root">${settings_icon}<span class="button-label">Settings</span></button>
                     </div>
@@ -280,6 +280,7 @@ pub fn render_shell(
             if (shell) {
                 shell.classList.remove('rail-collapsed');
                 shell.classList.remove('mobile-rail-open');
+                bvSyncRailToggle();
             }
         }
         function bvSelectChatRow(btn) {
@@ -289,11 +290,21 @@ pub fn render_shell(
             for (var i = 0; i < rows.length; i++) rows[i].classList.remove('is-active');
             selected.classList.add('is-active');
         }
+        function bvSyncRailToggle() {
+            var shell = document.getElementById('app-shell');
+            var toggle = document.querySelector('.rail-toggle');
+            if (!shell || !toggle) return;
+            var hidden = window.innerWidth < 768 ? !shell.classList.contains('mobile-rail-open') : shell.classList.contains('rail-collapsed');
+            var label = hidden ? 'Show sidebar' : 'Hide sidebar';
+            toggle.setAttribute('title', label);
+            toggle.setAttribute('aria-label', label);
+        }
         function bvToggleRail() {
             var shell = document.getElementById('app-shell');
             if (!shell) return;
             if (window.innerWidth < 768) shell.classList.toggle('mobile-rail-open');
             else shell.classList.toggle('rail-collapsed');
+            bvSyncRailToggle();
         }
         function bvToggleTheme() {
             var shell = document.getElementById('app-shell');
@@ -306,9 +317,13 @@ pub fn render_shell(
         }
         function bvSyncThemeToggle(theme) {
             var button = document.getElementById('theme-toggle');
-            if (button) button.setAttribute('aria-label', theme === 'light' ? 'Use dark theme' : 'Use light theme');
+            var labelText = theme === 'light' ? 'Dark Mode' : 'Light Mode';
+            if (button) {
+                button.setAttribute('aria-label', labelText);
+                button.setAttribute('title', labelText);
+            }
             var label = document.getElementById('theme-toggle-label');
-            if (label) label.textContent = theme === 'light' ? 'Light' : 'Dark';
+            if (label) label.textContent = labelText;
         }
         function bvInitTheme() {
             var shell = document.getElementById('app-shell');
@@ -321,6 +336,32 @@ pub fn render_shell(
             document.documentElement.setAttribute('data-theme', next);
             shell.setAttribute('data-theme', next);
             bvSyncThemeToggle(next);
+        }
+        function bvCloseHelp(except) {
+            var open = document.querySelectorAll('.help-tip.is-open');
+            for (var i = 0; i < open.length; i++) {
+                if (open[i] !== except) {
+                    open[i].classList.remove('is-open');
+                    var trigger = open[i].querySelector('.help-tip-btn');
+                    if (trigger) trigger.setAttribute('aria-expanded', 'false');
+                }
+            }
+        }
+        function bvToggleHelp(btn) {
+            var tip = btn.closest('.help-tip');
+            if (!tip) return;
+            var willOpen = !tip.classList.contains('is-open');
+            bvCloseHelp(tip);
+            if (willOpen) tip.classList.add('is-open');
+            else {
+                tip.classList.remove('is-open');
+                btn.blur();
+            }
+            btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+        }
+        function bvCloseModal() {
+            if (document.querySelector('#modal-root form.is-dirty') && !window.confirm('You have unsaved changes. Discard them?')) return;
+            document.getElementById('modal-root').innerHTML = '';
         }
         function bvClosePickers(except) {
             var open = document.querySelectorAll('.model-picker.is-open');
@@ -411,18 +452,22 @@ pub fn render_shell(
         document.addEventListener('change', function(e) { bvMarkFormDirty(e.target); }, true);
         document.addEventListener('click', function(e) {
             if (!e.target.closest('.model-picker')) bvClosePickers(null);
-            if (e.target.classList && e.target.classList.contains('modal-overlay')) {
-                var mr = document.getElementById('modal-root');
-                if (mr) mr.innerHTML = '';
-            }
+            if (!e.target.closest('.help-tip')) bvCloseHelp(null);
+            if (e.target.classList && e.target.classList.contains('modal-overlay')) bvCloseModal();
         });
         document.addEventListener('keydown', function(e) {
             if (e.key === 'Escape') {
                 bvClosePickers(null);
+                bvCloseHelp(null);
+                if (document.activeElement && document.activeElement.closest && document.activeElement.closest('.help-tip')) document.activeElement.blur();
                 var mr = document.getElementById('modal-root');
-                if (mr && mr.innerHTML) mr.innerHTML = '';
+                if (mr && mr.innerHTML) bvCloseModal();
                 var shell = document.getElementById('app-shell');
-                if (shell) { shell.classList.remove('drawer-open'); shell.classList.remove('mobile-rail-open'); }
+                if (shell) {
+                    shell.classList.remove('drawer-open');
+                    shell.classList.remove('mobile-rail-open');
+                    bvSyncRailToggle();
+                }
             }
         });
         function bvScrollChatBottom() {
