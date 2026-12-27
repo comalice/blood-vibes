@@ -501,7 +501,13 @@ priv fn resolve_approval_route(
     }
     if approve && succeeded && !session_id.is_empty() {
         let remaining: Vec<blood_vibe.store.PendingApproval> = blood_vibe.store.list_pending_approvals_by_session(session_id.clone())?
-        if remaining.is_empty() {
+        let has_pending: bool = false
+        for item in remaining {
+            if item.status == "pending" {
+                has_pending = true
+            }
+        }
+        if !has_pending {
             let found_session: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id.clone())?
             if found_session is .Some(session) {
                 let _ = run_agent_rounds(session, now_ns, now_ms)?
