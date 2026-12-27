@@ -19,7 +19,8 @@ body {
   line-height: 1.5;
 }
 
-/* Dark theme (default) */
+/* Dark theme (default — on :root so #modal-root and #app-shell both inherit all tokens) */
+:root,
 #app-shell {
   color-scheme: dark;
   --bg: #111117;
@@ -41,7 +42,9 @@ body {
   --del: #312027;
   --font-mono: 'IBM Plex Mono', Consolas, 'Courier New', monospace;
   scrollbar-color: var(--border) transparent;
+}
 
+#app-shell {
   display: grid;
   grid-template-columns: 264px minmax(0, 1fr);
   height: 100vh;
@@ -52,7 +55,8 @@ body {
   color: var(--text);
 }
 
-/* Light theme (explicit toggle or system preference if not overridden) */
+/* Light theme (explicit toggle on html and #app-shell so #modal-root matches too) */
+html[data-theme='light'],
 #app-shell[data-theme='light'] {
   color-scheme: light;
   --bg: #faf9fd;
