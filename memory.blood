@@ -1,0 +1,324 @@
+/// Slice 6A: lexical search and bounded expansion over archived session history.
+///
+/// Search results retain their session and project provenance. Expansion uses
+/// byte offsets, but every returned slice ends on a UTF-8 codepoint boundary.
+namespace blood_vibe.memory;
+
+priv const DEFAULT_SEARCH_LIMIT: u64 = 10
+priv const DEFAULT_EXPAND_BYTES: u64 = 1200
+priv const SNIPPET_BYTES: u64 = 220
+priv const REPLY_BYTES: u64 = 400
+priv const MAX_REPLIES: u64 = 2
+
+@derive(Eq, Show)
+pub struct MemoryHit {
+    pub message_id: str
+    pub session_id: str
+    pub session_title: str
+    pub project_id: str
+    pub role: str
+    pub created_at: i64
+    pub score: i64
+    pub snippet: str
+}
+
+@derive(Eq, Show)
+pub struct MemoryExpansion {
+    pub message_id: str
+    pub session_id: str
+    pub project_id: str
+    pub role: str
+    pub created_at: i64
+    pub text: str
+    pub next_offset: i64
+    pub replies_text: str
+}
+
+@derive(Eq, Show)
+pub enum MemoryError {
+    NotFound(str)
+    Store(str)
+    BadInput(str)
+}
+
+/// Split on Unicode whitespace and punctuation, fold ASCII case, discard
+/// one-character tokens, and preserve first-seen order while deduplicating.
+pub fn tokenize_query(query: str) -> Vec<str> {
+    let tokens: Vec<str> = Vec.new()
+    let current: str = std.text.with_capacity(16)
+    let current_chars: u64 = 0
+    let source: str = query.clone()
+    source.push(" ")
+
+    for c in source.chars() {
+        if std.text.is_alphanumeric(c) {
+            let folded: u32 = if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+            current.push_scalar(folded)
+            current_chars += 1
+        } else {
+            if current_chars > 1 && !tokens.contains(current) {
+                tokens.push(current.clone())
+            }
+            current.clear()
+            current_chars = 0
+        }
+    }
+    tokens
+}
+
+priv fn find_sub(haystack: str, needle: str) -> Option<u64> {
+    try {
+        let at: u64 = haystack.find(needle)?
+        .Some(at)
+    } catch {
+        err => .None,
+    }
+}
+
+/// Count exact alphanumeric words. The input and needle have already undergone
+/// the same ASCII case folding.
+priv fn word_frequency(content: str, needle: str) -> u64 {
+    let source: str = content.clone()
+    source.push(" ")
+    let word: str = std.text.with_capacity(16)
+    let count: u64 = 0
+    for c in source.chars() {
+        if std.text.is_alphanumeric(c) {
+            word.push_char(c)
+        } else {
+            if word == needle {
+                count += 1
+            }
+            word.clear()
+        }
+    }
+    count
+}
+
+/// Score substring frequency, give exact word matches an additional point, and
+/// reward covering every distinct query token. The second return value is the
+/// earliest matching byte offset for snippet construction.
+priv fn score_message(content: str, tokens: Vec<str>) -> (i64, u64) {
+    let folded: str = std.text.ascii_lower_str(content)
+    let score: i64 = 0
+    let matched: u64 = 0
+    let first_at: u64 = std.u64.MAX
+
+    for token in tokens {
+        let occurrences: u64 = folded.count(token)
+        if occurrences == 0 {
+            continue
+        }
+        matched += 1
+        let words: u64 = word_frequency(folded, token)
+        score += (occurrences + words).to_i64()
+        if find_sub(folded, token) is .Some(at) && at < first_at {
+            first_at = at
+        }
+    }
+
+    if matched == tokens.len() && !tokens.is_empty() {
+        score += 5 * tokens.len().to_i64()
+    }
+    (score, first_at)
+}
+
+/// Return at most roughly 220 bytes, centered on the earliest query match.
+/// Both slice boundaries are moved down to UTF-8 codepoint boundaries.
+priv fn make_snippet(content: str, first_at: u64) -> str {
+    if content.len() <= SNIPPET_BYTES {
+        return content.clone()
+    }
+
+    let latest_start: u64 = content.len() - SNIPPET_BYTES
+    let half: u64 = SNIPPET_BYTES / 2
+    let desired_start: u64 = if first_at > half { first_at - half } else { 0 }
+    let requested_start: u64 = if desired_start > latest_start { latest_start } else { desired_start }
+    let start: u64 = std.text.floor_char_boundary(content, requested_start)
+    let end: u64 = std.text.floor_char_boundary(content, start + SNIPPET_BYTES)
+    content[start..end].clone()
+}
+
+/// Search messages resolved through their sessions. Project and session filters
+/// are cumulative: a session filter never widens a project-only search.
+pub fn memory_search(
+    query: str,
+    project_id: str,
+    all_projects: bool,
+    session_filter: str,
+    limit: u64,
+) -> Vec<MemoryHit> needs { sql.Db } fails { MemoryError } {
+    let tokens: Vec<str> = tokenize_query(query)
+    if tokens.is_empty() {
+        return []
+    }
+
+    let sessions: Vec<blood_vibe.store.Session> = Vec.new()
+    if !session_filter.is_empty() {
+        let found: Option<blood_vibe.store.Session> = try {
+            blood_vibe.store.get_session(session_filter)?
+        } catch {
+            err => fail .Store("get_session: ${err}"),
+        }
+        if found is .Some(session) {
+            if all_projects || session.project_id == project_id {
+                sessions.push(session.clone())
+            }
+        }
+    } else {
+        let loaded: Vec<blood_vibe.store.Session> = try {
+            if all_projects {
+                blood_vibe.store.list_sessions()?
+            } else {
+                blood_vibe.store.list_sessions_by_project(project_id)?
+            }
+        } catch {
+            err => fail .Store("list_sessions: ${err}"),
+        }
+        for session in move loaded {
+            sessions.push(session)
+        }
+    }
+
+    let hits: Vec<MemoryHit> = Vec.new()
+    for session in sessions {
+        let messages: Vec<blood_vibe.store.Message> = try {
+            blood_vibe.store.list_messages_by_session(session.id)?
+        } catch {
+            err => fail .Store("list_messages_by_session: ${err}"),
+        }
+        for msg in move messages {
+            let (score, first_at) = score_message(msg.content, tokens)
+            if score == 0 {
+                continue
+            }
+            hits.push(MemoryHit {
+                message_id: msg.id.clone(),
+                session_id: session.id.clone(),
+                session_title: session.title.clone(),
+                project_id: session.project_id.clone(),
+                role: msg.role.clone(),
+                created_at: msg.created_at,
+                score,
+                snippet: make_snippet(msg.content, first_at),
+            })
+        }
+    }
+
+    hits.sort_by { a, b =>
+        b.score.cmp(a.score)
+            .then(b.created_at.cmp(a.created_at))
+            .then(a.message_id.cmp(b.message_id))
+    }
+
+    let cap: u64 = if limit == 0 { DEFAULT_SEARCH_LIMIT } else { limit }
+    let limited: Vec<MemoryHit> = Vec.new()
+    for hit in move hits {
+        if limited.len() >= cap {
+            break
+        }
+        limited.push(hit)
+    }
+    limited
+}
+
+priv fn bounded_prefix(content: str, max_bytes: u64) -> str {
+    if content.len() <= max_bytes {
+        return content.clone()
+    }
+    let requested_end: u64 = std.num.min(max_bytes, content.len())
+    let end: u64 = std.text.floor_char_boundary(content, requested_end)
+    // A very small budget can land inside the first codepoint. Include that
+    // whole codepoint rather than returning an empty, non-advancing slice.
+    if end == 0 && max_bytes > 0 {
+        end = std.text.decode_char(content, 0).len
+    }
+    content[0..end].clone()
+}
+
+/// Load one message and its session, page its content by byte offset, and
+/// optionally append at most two following messages from the same session.
+pub fn memory_expand(
+    message_id: str,
+    offset: u64,
+    max_chars: u64,
+    include_replies: bool,
+) -> MemoryExpansion needs { sql.Db } fails { MemoryError } {
+    let found_message: Option<blood_vibe.store.Message> = try {
+        blood_vibe.store.get_message(message_id)?
+    } catch {
+        err => fail .Store("get_message: ${err}"),
+    }
+    let msg: blood_vibe.store.Message = match found_message {
+        .Some(m) => m.clone(),
+        .None => fail .NotFound("message not found: ${message_id}"),
+    }
+
+    let found_session: Option<blood_vibe.store.Session> = try {
+        blood_vibe.store.get_session(msg.session_id)?
+    } catch {
+        err => fail .Store("get_session: ${err}"),
+    }
+    let session: blood_vibe.store.Session = match found_session {
+        .Some(s) => s.clone(),
+        .None => fail .NotFound("session not found: ${msg.session_id}"),
+    }
+
+    if offset > msg.content.len() {
+        fail .BadInput("offset ${offset} exceeds message length ${msg.content.len()}")
+    }
+    if !msg.content.is_char_boundary(offset) {
+        fail .BadInput("offset ${offset} is not a UTF-8 boundary")
+    }
+
+    let budget: u64 = if max_chars == 0 { DEFAULT_EXPAND_BYTES } else { max_chars }
+    let remaining: u64 = msg.content.len() - offset
+    let requested: u64 = std.num.min(budget, remaining)
+    let requested_end: u64 = offset + requested
+    let floored_end: u64 = std.text.floor_char_boundary(msg.content, requested_end)
+    let end: u64 = floored_end
+    if end == offset && requested_end < msg.content.len() {
+        end = offset + std.text.decode_char(msg.content, offset).len
+    }
+
+    let text: str = msg.content[offset..end].clone()
+    let next_offset: i64 = if end < msg.content.len() { end.to_i64() } else { -1i64 }
+    let replies_text: str = std.text.with_capacity(REPLY_BYTES * 2)
+
+    if include_replies {
+        let messages: Vec<blood_vibe.store.Message> = try {
+            blood_vibe.store.list_messages_by_session(msg.session_id)?
+        } catch {
+            err => fail .Store("list_messages_by_session: ${err}"),
+        }
+        let found_target: bool = false
+        let added: u64 = 0
+        for reply in messages {
+            if !found_target {
+                if reply.id == message_id {
+                    found_target = true
+                }
+                continue
+            }
+            if added >= MAX_REPLIES {
+                break
+            }
+            if added > 0 {
+                replies_text.push("\n\n")
+            }
+            replies_text.push(bounded_prefix(reply.content, REPLY_BYTES))
+            added += 1
+        }
+    }
+
+    MemoryExpansion {
+        message_id: msg.id.clone(),
+        session_id: session.id.clone(),
+        project_id: session.project_id.clone(),
+        role: msg.role.clone(),
+        created_at: msg.created_at,
+        text,
+        next_offset,
+        replies_text,
+    }
+}

@@ -1,0 +1,161 @@
+/// Slice 6A tests for session-history tokenization, search, and expansion.
+namespace blood_vibe.memory;
+
+priv fn make_project(id: str) -> blood_vibe.store.Project {
+    blood_vibe.store.Project {
+        id: id.clone(),
+        name: "Project ${id}",
+        root_path: "/work/${id}",
+        default_shell: "sh",
+        default_provider_id: "",
+        default_model: "",
+        created_at: 1i64,
+        last_opened_at: 0i64,
+        archived: 0i64,
+    }
+}
+
+priv fn make_session(id: str, project_id: str, created_at: i64) -> blood_vibe.store.Session {
+    blood_vibe.store.Session {
+        id: id.clone(),
+        project_id: project_id.clone(),
+        title: "${id} title",
+        provider_id: "",
+        model: "",
+        auto_approve_edits: 0i64,
+        auto_approve_shell: 0i64,
+        created_at,
+        updated_at: created_at,
+    }
+}
+
+priv fn make_message(id: str, session_id: str, content: str, created_at: i64) -> blood_vibe.store.Message {
+    blood_vibe.store.Message {
+        id: id.clone(),
+        session_id: session_id.clone(),
+        role: "user",
+        content: content.clone(),
+        tool_calls_json: "",
+        tool_call_id: "",
+        created_at,
+    }
+}
+
+test "tokenize_query folds ASCII, splits punctuation, and deduplicates" {
+    let got: Vec<str> = tokenize_query("  Hello, HELLO! world-wide a an _under_score 42...42 ")
+    let want: Vec<str> = ["hello", "world", "wide", "an", "under", "score", "42"]
+    assert got == want
+    assert tokenize_query("a I ,,, !!!").is_empty()
+}
+
+test "memory_search scopes projects and sessions and ranks more token matches higher" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-a"))? == 1
+        assert blood_vibe.store.create_project(make_project("p-b"))? == 1
+        assert blood_vibe.store.create_session(make_session("s-a", "p-a", 1i64))? == 1
+        assert blood_vibe.store.create_session(make_session("s-b", "p-b", 2i64))? == 1
+
+        assert blood_vibe.store.create_message(make_message("a1", "s-a", "alpha only", 10i64))? == 1
+        assert blood_vibe.store.create_message(make_message("a2", "s-a", "alpha beta gamma", 20i64))? == 1
+        assert blood_vibe.store.create_message(make_message("a3", "s-a", "beta", 30i64))? == 1
+        assert blood_vibe.store.create_message(make_message("b1", "s-b", "alpha beta", 40i64))? == 1
+
+        let project_hits: Vec<MemoryHit> = memory_search("ALPHA beta", "p-a", false, "", 0)?
+        assert project_hits.len() == 3u64
+        assert project_hits[0].message_id == "a2"
+        assert project_hits[0].score > project_hits[1].score
+        assert project_hits[1].message_id == "a3"
+        assert project_hits[0].session_id == "s-a"
+        assert project_hits[0].session_title == "s-a title"
+        assert project_hits[0].project_id == "p-a"
+        assert project_hits[0].role == "user"
+        assert project_hits[0].created_at == 20i64
+        assert project_hits[0].snippet.contains("alpha")
+        assert project_hits[0].snippet.len() <= 220u64
+
+        let all_hits: Vec<MemoryHit> = memory_search("alpha beta", "p-a", true, "", 0)?
+        assert all_hits.len() == 4u64
+        assert all_hits[0].message_id == "b1"
+        assert all_hits[0].project_id == "p-b"
+
+        let session_hits: Vec<MemoryHit> = memory_search("alpha", "p-b", false, "s-b", 0)?
+        assert session_hits.len() == 1u64
+        assert session_hits[0].message_id == "b1"
+
+        let wrong_project: Vec<MemoryHit> = memory_search("alpha", "p-a", false, "s-b", 0)?
+        assert wrong_project.is_empty()
+
+        let limited: Vec<MemoryHit> = memory_search("alpha beta", "p-a", false, "", 1)?
+        assert limited.len() == 1u64
+        assert limited[0].message_id == "a2"
+        assert memory_search("missing", "p-a", false, "", 0)?.is_empty()
+    }
+}
+
+test "memory_expand pages a long message and includes only the next two replies" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_session(make_session("s-long", "p-long", 1i64))? == 1
+        let long_content: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWX"
+        assert blood_vibe.store.create_message(make_message("before", "s-long", "earlier message", 9i64))? == 1
+        assert blood_vibe.store.create_message(make_message("target", "s-long", long_content, 10i64))? == 1
+        assert blood_vibe.store.create_message(make_message("reply-1", "s-long", "first reply body", 11i64))? == 1
+        assert blood_vibe.store.create_message(make_message("reply-2", "s-long", "second reply body", 12i64))? == 1
+        assert blood_vibe.store.create_message(make_message("reply-3", "s-long", "third reply must not appear", 13i64))? == 1
+
+        let first: MemoryExpansion = memory_expand("target", 0, 20, true)?
+        assert first.message_id == "target"
+        assert first.session_id == "s-long"
+        assert first.project_id == "p-long"
+        assert first.text == "0123456789abcdefghij"
+        assert first.next_offset == 20i64
+        assert first.replies_text.contains("first reply body")
+        assert first.replies_text.contains("second reply body")
+        assert !first.replies_text.contains("third reply must not appear")
+        assert !first.replies_text.contains("earlier message")
+
+        let second: MemoryExpansion = memory_expand("target", first.next_offset.to_u64(), 20, false)?
+        assert second.text == "klmnopqrstuvwxyzABCD"
+        assert second.next_offset == 40i64
+        assert second.replies_text.is_empty()
+
+        let third: MemoryExpansion = memory_expand("target", second.next_offset.to_u64(), 20, false)?
+        assert third.text == "EFGHIJKLMNOPQRSTUVWX"
+        assert third.next_offset == -1i64
+
+        let combined: str = first.text.clone()
+        combined.push(second.text)
+        combined.push(third.text)
+        assert combined == long_content
+    }
+}
+
+test "memory_expand keeps paging on UTF-8 boundaries and validates offsets" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_session(make_session("s-utf8", "p-utf8", 1i64))? == 1
+        let content: str = "Aé🙂Z"
+        assert blood_vibe.store.create_message(make_message("utf8", "s-utf8", content, 2i64))? == 1
+
+        let first: MemoryExpansion = memory_expand("utf8", 0, 2, false)?
+        assert first.text == "A"
+        assert first.next_offset == 1i64
+        let second: MemoryExpansion = memory_expand("utf8", 1, 1, false)?
+        assert second.text == "é"
+        assert second.next_offset == 3i64
+        let third: MemoryExpansion = memory_expand("utf8", 3, 3, false)?
+        assert third.text == "🙂"
+        assert third.next_offset == 7i64
+        let fourth: MemoryExpansion = memory_expand("utf8", 7, 3, false)?
+        assert fourth.text == "Z"
+        assert fourth.next_offset == -1i64
+
+        let bad_offset: Result<MemoryExpansion, MemoryError> = try memory_expand("utf8", 2, 4, false)
+        assert bad_offset is .Err(.BadInput(_))
+        let past_end: Result<MemoryExpansion, MemoryError> = try memory_expand("utf8", 99, 4, false)
+        assert past_end is .Err(.BadInput(_))
+        let missing: Result<MemoryExpansion, MemoryError> = try memory_expand("missing", 0, 0, false)
+        assert missing is .Err(.NotFound(_))
+    }
+}
