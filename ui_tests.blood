@@ -276,19 +276,22 @@ test "render_session_stage renders toggles, messages, inline approval, and compo
         assert html.contains("Alpha")
         assert html.contains("hi there")
         assert html.contains("tool-pill")
-        assert html.contains("hx-post=\"/sessions/s-1/toggles\"")
-        assert html.contains("name=\"auto_approve_edits\"")
-        assert html.contains("name=\"auto_approve_shell\"")
+        assert html.contains("hx-get=\"/sessions/s-1/settings\"")
         assert html.contains("diff-card")
         assert html.contains("Edit src/main.blood")
         assert html.contains("hx-post=\"/approvals/pa-1/approve\"")
         assert html.contains("hx-post=\"/approvals/pa-1/reject\"")
         assert html.contains("hx-post=\"/sessions/s-1/chat\"")
         assert html.contains("hx-target=\"#center-stage\"")
+
+        let settings_html: str = render_session_settings_modal("s-1")?
+        assert settings_html.contains("hx-post=\"/sessions/s-1/toggles\"")
+        assert settings_html.contains("name=\"auto_approve_edits\"")
+        assert settings_html.contains("name=\"auto_approve_shell\"")
     }
 }
 
-test "render_session_stage offers registered models and Auto-title in the top bar" {
+test "render_session_stage offers registered models and Auto-title in session settings" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         blood_vibe.store.init_schema()?
         assert blood_vibe.store.create_provider(make_provider("prov-1", "OpenRouter", "sk-secret-value"))? == 1
@@ -297,10 +300,13 @@ test "render_session_stage offers registered models and Auto-title in the top ba
         session.provider_id = "prov-1"
         assert blood_vibe.store.create_session(session)? == 1
 
-        let html: str = render_session_stage("s-1")?
+        let stage_html: str = render_session_stage("s-1")?
+        assert stage_html.contains("hx-get=\"/sessions/s-1/settings\"")
+        assert stage_html.contains("gpt-4o")
+
+        let html: str = render_session_settings_modal("s-1")?
         assert html.contains("hx-post=\"/sessions/s-1/model\"")
         assert html.contains("name=\"model_ref\"")
-        assert html.contains("data-autosubmit=\"true\"")
         assert html.contains("model-picker-search")
         assert html.contains("data-value=\"prov-1::gpt-4o\"")
         assert html.contains("GPT-4o")

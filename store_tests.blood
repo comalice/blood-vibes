@@ -724,3 +724,123 @@ test "update_session_title and update_session_model" {
         assert update_session_model("missing", "prov-2", "m-b", 32i64)? == 0
     }
 }
+
+// ---------------------------------------------------------------------------
+// Session archiving
+// ---------------------------------------------------------------------------
+
+test "session archiving filters active and archived sessions" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        assert create_project(Project {
+            id: "p-alpha"
+            name: "Alpha"
+            root_path: "/work/alpha"
+            default_shell: "sh"
+            default_provider_id: "prov-1"
+            default_model: "m-a"
+            created_at: 1i64
+            last_opened_at: 0i64
+            archived: 0i64
+        })? == 1
+
+        // The `archived` field defaults to 0 when omitted from a literal.
+        assert create_session(Session {
+            id: "s-a1"
+            project_id: "p-alpha"
+            title: "Alpha older"
+            provider_id: "prov-1"
+            model: "m-a"
+            auto_approve_edits: 0i64
+            auto_approve_shell: 0i64
+            created_at: 1i64
+            updated_at: 10i64
+        })? == 1
+        assert create_session(Session {
+            id: "s-a2"
+            project_id: "p-alpha"
+            title: "Alpha newer"
+            provider_id: "prov-1"
+            model: "m-a"
+            auto_approve_edits: 0i64
+            auto_approve_shell: 0i64
+            created_at: 2i64
+            updated_at: 20i64
+            archived: 1i64
+        })? == 1
+        assert create_session(Session {
+            id: "s-general"
+            project_id: ""
+            title: "General"
+            provider_id: ""
+            model: ""
+            auto_approve_edits: 0i64
+            auto_approve_shell: 0i64
+            created_at: 3i64
+            updated_at: 30i64
+        })? == 1
+
+        assert get_session("s-a1")? is .Some(s) && s.archived == 0
+        assert list_active_sessions()?.len() == 2u64
+        assert list_archived_sessions()?.len() == 1u64
+        assert list_active_sessions_by_project("p-alpha")?.len() == 1u64
+        assert list_active_sessions_by_project("")?.len() == 1u64
+
+        // Most recently updated first.
+        assert list_active_sessions()?[0].id == "s-general"
+        assert list_active_sessions()?[1].id == "s-a1"
+        assert list_archived_sessions()?[0].id == "s-a2"
+
+        // Archive an active session.
+        assert set_session_archived("s-a1", 1i64, 40i64)? == 1
+        assert get_session("s-a1")? is .Some(s) && s.archived == 1 && s.updated_at == 40
+        assert list_active_sessions()?.len() == 1u64
+        assert list_archived_sessions()?.len() == 2u64
+        assert list_active_sessions()?[0].id == "s-general"
+
+        // Unarchive it again.
+        assert set_session_archived("s-a1", 0i64, 50i64)? == 1
+        assert list_active_sessions()?.len() == 2u64
+        assert list_archived_sessions()?.len() == 1u64
+
+        // A missing id changes nothing.
+        assert set_session_archived("missing", 1i64, 60i64)? == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Project settings updates
+// ---------------------------------------------------------------------------
+
+test "update_project_settings changes editable fields only" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        assert create_project(Project {
+            id: "p-1"
+            name: "Old"
+            root_path: "/old"
+            default_shell: "sh"
+            default_provider_id: "prov-1"
+            default_model: "m-a"
+            created_at: 5i64
+            last_opened_at: 7i64
+            archived: 0i64
+        })? == 1
+
+        assert update_project_settings("p-1", "New", "/new", "zsh", "prov-2", "m-b")? == 1
+        assert get_project("p-1")? is .Some(p)
+            && p.name == "New"
+            && p.root_path == "/new"
+            && p.default_shell == "zsh"
+            && p.default_provider_id == "prov-2"
+            && p.default_model == "m-b"
+            && p.created_at == 5
+            && p.last_opened_at == 7
+            && p.archived == 0
+
+        assert update_project_settings("missing", "x", "/x", "sh", "", "")? == 0
+        assert get_project("missing")? is .None
+    }
+}

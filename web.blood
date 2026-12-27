@@ -14,7 +14,7 @@ priv fn rail_tab(active_tab: str, tab: str, icon: str, label: str, route: str) -
     let class_name: str = if selected { "rail-tab is-active" } else { "rail-tab" }
     let current: str = if selected { " aria-current=\"page\"" } else { "" }
     """
-    <a class="${class_name}" href="${route}" hx-get="${route}" hx-target="#rail-content" hx-swap="innerHTML"${current}>
+    <a class="${class_name}" href="${route}" hx-get="${route}" hx-target="#rail-content" hx-swap="innerHTML" onclick="bvSelectRailTab(this)"${current}>
         <span class="rail-tab-icon" aria-hidden="true">${icon}</span>
         <span class="rail-label">${label}</span>
     </a>
@@ -54,8 +54,8 @@ pub fn render_shell(title: str, active_tab: str, rail_html: str, center_html: st
                     <button type="button" class="icon-button rail-toggle" title="Toggle left rail" aria-label="Toggle left rail" onclick="document.getElementById('app-shell').classList.toggle('rail-collapsed')">☰</button>
                 </div>
                 <nav class="rail-tabs" aria-label="Workspace sections">
-                    ${projects_tab}
                     ${chats_tab}
+                    ${projects_tab}
                     ${files_tab}
                     ${runs_tab}
                     ${memory_tab}
@@ -79,8 +79,6 @@ pub fn render_shell(title: str, active_tab: str, rail_html: str, center_html: st
                         <span class="topbar-title">Workspace</span>
                     </div>
                     <div class="top-bar-actions">
-                        <label class="toggle topbar-optional"><input type="checkbox" name="auto_approve_edits"> Auto-approve edits</label>
-                        <label class="toggle topbar-optional"><input type="checkbox" name="auto_approve_shell"> Auto-approve shell</label>
                         <button type="button" class="button button-ghost" hx-get="/workflows" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">Workflows</button>
                     </div>
                 </header>
@@ -117,6 +115,15 @@ pub fn render_shell(title: str, active_tab: str, rail_html: str, center_html: st
         </div>
         <div id="modal-root"></div>
         <script>
+        function bvSelectRailTab(el) {
+            var tabs = document.querySelectorAll('.rail-tab');
+            for (var i = 0; i < tabs.length; i++) {
+                tabs[i].classList.remove('is-active');
+                tabs[i].removeAttribute('aria-current');
+            }
+            el.classList.add('is-active');
+            el.setAttribute('aria-current', 'page');
+        }
         function bvClosePickers(except) {
             var open = document.querySelectorAll('.model-picker.is-open');
             for (var i = 0; i < open.length; i++) {
@@ -165,9 +172,17 @@ pub fn render_shell(title: str, active_tab: str, rail_html: str, center_html: st
         }
         document.addEventListener('click', function(e) {
             if (!e.target.closest('.model-picker')) bvClosePickers(null);
+            if (e.target.classList && e.target.classList.contains('modal-overlay')) {
+                var mr = document.getElementById('modal-root');
+                if (mr) mr.innerHTML = '';
+            }
         });
         document.addEventListener('keydown', function(e) {
-            if (e.key === 'Escape') bvClosePickers(null);
+            if (e.key === 'Escape') {
+                bvClosePickers(null);
+                var mr = document.getElementById('modal-root');
+                if (mr && mr.innerHTML) mr.innerHTML = '';
+            }
         });
         </script>
     </body>
