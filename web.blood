@@ -264,6 +264,7 @@ pub fn render_shell(
         }
         function bvShowProject(id) {
             bvSyncProjectContext(id);
+            window.bvLastSessionId = '';
             var path = id ? '/projects/' + encodeURIComponent(id) : '/projects/general';
             htmx.ajax('GET', path, '#center-stage');
             bvReloadRail();
@@ -280,6 +281,7 @@ pub fn render_shell(
         }
         function bvProjectButton(button) {
             bvSyncProjectContext(button.getAttribute('data-project-id') || '');
+            bvActivateRailTab('chats');
             bvReloadRail();
         }
         function bvActivateRailTab(tabName) {
@@ -314,6 +316,7 @@ pub fn render_shell(
             var rows = document.querySelectorAll('.rail-chat-row');
             for (var i = 0; i < rows.length; i++) rows[i].classList.remove('is-active');
             selected.classList.add('is-active');
+            bvActivateRailTab('chats');
         }
         function bvSyncRailToggle() {
             var shell = document.getElementById('app-shell');
@@ -323,6 +326,8 @@ pub fn render_shell(
             var label = hidden ? 'Show sidebar' : 'Hide sidebar';
             toggle.setAttribute('title', label);
             toggle.setAttribute('aria-label', label);
+            var toggleLabel = toggle.querySelector('.button-label');
+            if (toggleLabel) toggleLabel.textContent = hidden ? 'Show' : 'Hide';
         }
         function bvToggleRail() {
             var shell = document.getElementById('app-shell');
@@ -688,14 +693,36 @@ pub fn render_shell(
         document.body.addEventListener('htmx:afterSwap', function(e) { bvRenderMarkdown(e.target || document); });
         document.body.addEventListener('htmx:oobAfterSwap', function(e) { bvRenderMarkdown(e.target || document); });
         function bvCopyCode(btn) {
-            if (!navigator.clipboard || !btn.parentElement) return;
-            var code = btn.parentElement.querySelector('pre code');
+            var wrap = btn.closest('.md-code-wrap');
+            var code = wrap ? wrap.querySelector('pre code') : null;
             if (!code) return;
+            var text = code.textContent || '';
             var original = btn.textContent || 'Copy';
-            navigator.clipboard.writeText(code.textContent || '').then(function() {
+            function markCopied() {
                 btn.textContent = 'Copied';
                 setTimeout(function() { btn.textContent = original; }, 1400);
-            }).catch(function() { btn.textContent = original; });
+            }
+            function fallbackCopy() {
+                var area = document.createElement('textarea');
+                area.value = text;
+                area.setAttribute('readonly', '');
+                area.style.position = 'fixed';
+                area.style.top = '-1000px';
+                document.body.appendChild(area);
+                area.select();
+                try {
+                    document.execCommand('copy');
+                    markCopied();
+                } catch (e) {
+                    btn.textContent = original;
+                }
+                document.body.removeChild(area);
+            }
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text).then(markCopied).catch(fallbackCopy);
+            } else {
+                fallbackCopy();
+            }
         }
         function bvAttachFile(relPath) {
             var input = document.querySelector('.composer-input');
@@ -710,7 +737,7 @@ pub fn render_shell(
         }
         function bvFilterList(input) {
             var q = (input.value || '').toLowerCase().trim();
-            var scope = input.closest('.attach-picker') || input.closest('.rail-section') || document;
+            var scope = input.closest('.drawer-section') || input.closest('.rail-section') || document;
             var rows = scope.querySelectorAll('[data-file-path]');
             var shown = 0;
             for (var i = 0; i < rows.length; i++) {

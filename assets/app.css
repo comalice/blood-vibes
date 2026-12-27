@@ -23,20 +23,24 @@ body {
 :root,
 #app-shell {
   color-scheme: dark;
-  --bg: #111117;
-  --surface: #17171f;
-  --surface-elevated: #20202c;
-  --hover: #272735;
-  --border: #303040;
-  --text: #f1eff7;
-  --text-muted: #aba9bd;
-  --accent: #baa4ff;
-  --accent-ink: #211738;
-  --violet: #c8b6ff;
-  --tint: #262039;
-  --success: #8bddb1;
-  --danger: #ffa5ad;
-  --warn: #ffcc87;
+  --bg: #0e1419;
+  --surface: #162028;
+  --surface-elevated: #202e3a;
+  --hover: #293a49;
+  --border: #5a6f82;
+  --text: #f3f6f8;
+  --text-muted: #b3c2ce;
+  --accent: #9ec5ff;
+  --accent-ink: #0b1624;
+  --violet: #c5b4ff;
+  --tint: #1d2d3d;
+  --success: #6ee7b7;
+  --danger: #fda4af;
+  --warn: #fbbf24;
+  --accent-border: #7aaef7;
+  --danger-border: #f87171;
+  --warn-border: #f59e0b;
+  --success-border: #34d399;
   --warn-tint: #392a20;
   --add: #172b25;
   --del: #312027;
@@ -91,7 +95,7 @@ body {
   gap: 6px;
   min-height: 34px;
   padding: 6px 12px;
-  border: 1px solid transparent;
+  border: 1px solid var(--border);
   border-radius: 8px;
   font-size: 13px;
   font-weight: 500;
@@ -104,7 +108,7 @@ body {
 
 .menubar-nav .rail-tab.is-active {
   background: var(--tint);
-  border-color: rgba(186, 164, 255, 0.35);
+  border-color: var(--accent-border);
   color: var(--violet);
   font-weight: 500;
 }
@@ -146,20 +150,24 @@ body {
 html[data-theme='light'],
 #app-shell[data-theme='light'] {
   color-scheme: light;
-  --bg: #faf9fd;
+  --bg: #f5f1e6;
   --surface: #ffffff;
-  --surface-elevated: #f3f0fa;
-  --hover: #ede8f8;
-  --border: #d8d1e4;
-  --text: #201a2d;
-  --text-muted: #62596e;
-  --accent: #6447ac;
+  --surface-elevated: #ebe5d5;
+  --hover: #e1d9c5;
+  --border: #767d85;
+  --text: #151c24;
+  --text-muted: #45515e;
+  --accent: #3b4cca;
   --accent-ink: #ffffff;
-  --violet: #5b3c9e;
-  --tint: #eee7fb;
-  --success: #155d43;
-  --danger: #942b41;
-  --warn: #79420c;
+  --violet: #4c2f99;
+  --tint: #e3e7fa;
+  --success: #0f5c41;
+  --danger: #9e1c36;
+  --warn: #854608;
+  --accent-border: #3b4cca;
+  --danger-border: #9e1c36;
+  --warn-border: #854608;
+  --success-border: #0f5c41;
   --warn-tint: #fff0d9;
   --add: #e3f5eb;
   --del: #fae6ea;
@@ -303,7 +311,7 @@ pre {
   width: 34px;
   height: 34px;
   border-radius: 9px;
-  border: 1px solid rgba(186, 164, 255, 0.35);
+  border: 1px solid var(--accent-border);
   background: var(--tint);
   color: var(--violet);
   font-family: var(--font-mono);
@@ -318,7 +326,7 @@ pre {
   width: 30px;
   height: 30px;
   border-radius: 8px;
-  border: 1px solid rgba(186, 164, 255, 0.35);
+  border: 1px solid var(--accent-border);
   background: var(--tint);
   color: var(--violet);
   flex-shrink: 0;
@@ -425,7 +433,7 @@ pre {
 
 .rail-list-item.is-active {
   background: var(--tint);
-  border-color: rgba(186, 164, 255, 0.3);
+  border-color: var(--accent-border);
 }
 
 .rail-item-row {
@@ -572,7 +580,7 @@ pre {
   max-width: 88%;
   padding: 10px 14px;
   border-radius: 12px 12px 3px 12px;
-  border: 1px solid rgba(186, 164, 255, 0.25);
+  border: 1px solid var(--accent-border);
   background: var(--tint);
   color: var(--text);
   white-space: pre-wrap;
@@ -835,7 +843,7 @@ pre {
 .button-ghost {
   background: var(--surface-elevated);
   border-color: var(--border);
-  color: var(--text-muted);
+  color: var(--text);
 }
 
 .button-ghost:hover {
@@ -847,7 +855,7 @@ pre {
 
 .button-danger {
   background: var(--del);
-  border-color: rgba(255, 165, 173, 0.35);
+  border-color: var(--danger-border);
   color: var(--danger);
 }
 
@@ -916,7 +924,7 @@ pre {
 }
 
 .project-pill {
-  border-color: rgba(186, 164, 255, 0.3);
+  border-color: var(--accent-border);
   background: var(--tint);
   color: var(--violet);
 }
@@ -930,7 +938,7 @@ pre {
 
 .alert-badge.has-unread {
   background: var(--tint);
-  border-color: rgba(186, 164, 255, 0.4);
+  border-color: var(--accent-border);
   color: var(--violet);
 }
 
@@ -1290,7 +1298,7 @@ pre {
   margin: 0 0 10px;
   padding: 6px 10px;
   border-radius: 8px;
-  border: 1px solid rgba(139, 221, 177, 0.35);
+  border: 1px solid var(--success-border);
   background: var(--add);
   color: var(--success);
   font-size: 12.5px;
@@ -1330,7 +1338,7 @@ pre {
 }
 
 .bv-toast-notice.is-error {
-  border-color: rgba(255, 165, 173, 0.55);
+  border-color: var(--danger-border);
   color: var(--danger);
 }
 
@@ -1524,25 +1532,25 @@ pre {
 }
 
 .badge-info {
-  border-color: rgba(186, 164, 255, 0.3);
+  border-color: var(--accent-border);
   background: var(--tint);
   color: var(--violet);
 }
 
 .badge-warning {
-  border-color: rgba(255, 204, 135, 0.35);
+  border-color: var(--warn-border);
   background: var(--warn-tint);
   color: var(--warn);
 }
 
 .badge-success {
-  border-color: rgba(139, 221, 177, 0.35);
+  border-color: var(--success-border);
   background: var(--add);
   color: var(--success);
 }
 
 .badge-danger {
-  border-color: rgba(255, 165, 173, 0.35);
+  border-color: var(--danger-border);
   background: var(--del);
   color: var(--danger);
 }
@@ -1638,7 +1646,7 @@ pre {
   min-height: 40px;
   padding: 6px 28px 6px 34px;
   border-radius: 9px;
-  border: 1px solid rgba(186, 164, 255, 0.32);
+  border: 1px solid var(--accent-border);
   background: var(--tint);
   color: var(--text);
   font-weight: 600;
@@ -1710,7 +1718,7 @@ pre {
   width: 100%;
   justify-content: flex-start;
   min-height: 40px;
-  border: 1px solid rgba(186, 164, 255, 0.32);
+  border: 1px solid var(--accent-border);
   background: var(--tint);
   color: var(--violet);
   font-weight: 600;
@@ -1754,7 +1762,7 @@ pre {
 
 .rail-chat-row.is-active {
   background: var(--tint);
-  border-color: rgba(186, 164, 255, 0.28);
+  border-color: var(--accent-border);
 }
 
 .rail-chat-main {
@@ -1951,6 +1959,10 @@ pre.memory-hit {
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 12px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease, transform 0.06s ease, box-shadow 0.06s ease;
 }
 
@@ -2001,7 +2013,7 @@ pre.memory-hit {
   margin: 0;
   padding: 10px 14px;
   border-radius: 12px 12px 3px 12px;
-  border: 1px solid rgba(186, 164, 255, 0.24);
+  border: 1px solid var(--accent-border);
   background: var(--tint);
   color: var(--text);
   white-space: pre-wrap;
@@ -2106,23 +2118,11 @@ pre.memory-hit {
   margin: 10px 0;
 }
 
-.md-code-wrap .code-block {
-  padding-top: 40px;
-}
-
 .md-code-wrap pre code {
   padding: 0;
   border: 0;
   background: transparent;
   font-size: inherit;
-}
-
-.md-copy-btn {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  z-index: 1;
-  background: var(--surface-elevated);
 }
 
 /* Tool Pills */
@@ -2359,6 +2359,13 @@ pre.memory-hit {
 .workflow-task-input {
   max-width: 180px;
   margin-left: 4px;
+}
+
+.center-pane .workflow-task-input,
+.detail-stage .workflow-task-input {
+  max-width: none;
+  flex: 1 1 280px;
+  min-width: 220px;
 }
 
 .attach-picker .attach-filter {
@@ -2795,7 +2802,7 @@ pre.memory-hit {
 .danger-zone {
   margin-top: 1rem;
   padding: 12px;
-  border: 1px solid rgba(255, 165, 173, 0.45);
+  border: 1px solid var(--danger-border);
   border-radius: 10px;
   background: var(--del);
 }

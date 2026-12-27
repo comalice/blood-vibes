@@ -329,17 +329,17 @@ pub fn render_files_stage(project_id: str) -> str needs { sql.Db, std.sys.Fs } f
                 }
                 if line.ends_with("/") {
                     let safe_dir: str = blood_vibe.escape_html(line)
-                    out.push("<li class=\"rail-list-item muted monospace\"><strong>${safe_dir}</strong></li>")
+                    out.push("<li class=\"rail-list-item muted monospace\" data-file-path=\"${safe_dir}\"><strong>${safe_dir}</strong></li>")
                     continue
                 }
                 let (path, line_count) = split_once(line, "\t")
                 let safe_path: str = blood_vibe.escape_html(path)
                 let encoded_path: str = url_encode(path)
                 let line_label: str = if line_count == "-" { "binary".clone() } else { "${line_count} lines" }
-                out.push("<li class=\"rail-list-item\">")
+                out.push("<li class=\"rail-list-item\" data-file-path=\"${safe_path}\">")
                 out.push("<div class=\"card-actions\" style=\"justify-content:space-between;align-items:center\">")
                 out.push("<button type=\"button\" class=\"button button-ghost monospace\" hx-get=\"/drawer/file?project_id=${safe_id}&path=${encoded_path}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">${file_icon}<span>${safe_path}</span></button>")
-                out.push("<span class=\"card-actions\"><span class=\"muted\">${line_label}</span><button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/file?project_id=${safe_id}&path=${encoded_path}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">Preview</button></span>")
+                out.push("<span class=\"card-actions\"><span class=\"muted\">${line_label}</span><button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/file?project_id=${safe_id}&path=${encoded_path}&in_drawer=1\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">Preview</button></span>")
                 out.push("</div>")
                 out.push("</li>")
             }
@@ -411,7 +411,7 @@ pub fn render_memory_stage(project_id: str, query: str, all_projects: bool) -> s
                 out.push("<li class=\"rail-list-item\">")
                 out.push("<div style=\"display:flex;justify-content:space-between;align-items:center;gap:8px\"><strong>${safe_title}</strong><span class=\"badge\">${safe_role}</span></div>")
                 out.push("<div class=\"muted\">${safe_snippet}</div>")
-                out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-primary\" hx-get=\"/drawer/memory/${safe_id}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">Expand thread</button><button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/memory/${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">Preview in drawer</button></div>")
+                out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-primary\" hx-get=\"/drawer/memory/${safe_id}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">Expand thread</button><button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/memory/${safe_id}?in_drawer=1\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">Preview in drawer</button></div>")
                 out.push("</li>")
             }
             out.push("</ul>")
@@ -1752,12 +1752,21 @@ pub fn render_welcome_stage() -> str {
 // ---------------------------------------------------------------------------
 
 pub fn render_file_drawer(project_id: str, rel_path: str, start_line: u64) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    render_file_drawer_mode(project_id, rel_path, start_line, false)?
+}
+
+/// Shared renderer for the file viewer. `in_drawer` drops the breadcrumb bar
+/// (the RHS drawer already has its own chrome) and keeps pagination inside
+/// `#drawer-content` instead of the full-width center stage.
+pub fn render_file_drawer_mode(project_id: str, rel_path: str, start_line: u64, in_drawer: bool) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let found: Option<blood_vibe.store.Project> = blood_vibe.store.get_project(project_id.clone())?
-    let project_label: str = if found is .Some(p) { p.name.clone() } else { "General".clone() }
     let start: u64 = if start_line == 0u64 { 1u64 } else { start_line }
     let out: str = ""
     out.push("<div class=\"detail-stage\">")
-    out.push(detail_stage_bar_for(project_id, project_label, "Files › ${rel_path}"))
+    if !in_drawer {
+        let project_label: str = if found is .Some(p) { p.name.clone() } else { "General".clone() }
+        out.push(detail_stage_bar_for(project_id, project_label, "Files › ${rel_path}"))
+    }
     out.push("<div class=\"drawer-section\">")
     match found {
         .None => {
@@ -1810,7 +1819,11 @@ pub fn render_file_drawer(project_id: str, rel_path: str, start_line: u64) -> st
             }
             if !next_content.is_empty() {
                 let next_href: str = file_drawer_href(proj.id, rel_path, start + 200u64)
-                out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"${next_href}\" hx-target=\"#center-stage\">Load next 200 lines</button>")
+                if in_drawer {
+                    out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"${next_href}&in_drawer=1\" hx-target=\"#drawer-content\">Load next 200 lines</button>")
+                } else {
+                    out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"${next_href}\" hx-target=\"#center-stage\">Load next 200 lines</button>")
+                }
             }
         }
     }
@@ -1991,6 +2004,12 @@ pub fn render_workflow_drawer(run_id: str) -> str needs { sql.Db } fails { sql.E
 }
 
 pub fn render_memory_drawer(message_id: str, offset: u64) -> str needs { sql.Db } {
+    render_memory_drawer_mode(message_id, offset, false)
+}
+
+/// Shared renderer for one memory thread. `in_drawer` omits the duplicate
+/// breadcrumb bar and keeps the next-page control inside `#drawer-content`.
+pub fn render_memory_drawer_mode(message_id: str, offset: u64, in_drawer: bool) -> str needs { sql.Db } {
     let expansion: Option<blood_vibe.memory.MemoryExpansion> = try {
         .Some(blood_vibe.memory.memory_expand(message_id, offset, 0u64, true)?)
     } catch {
@@ -1998,7 +2017,9 @@ pub fn render_memory_drawer(message_id: str, offset: u64) -> str needs { sql.Db 
     }
     let out: str = ""
     out.push("<div class=\"detail-stage\">")
-    out.push(detail_stage_bar("Memory"))
+    if !in_drawer {
+        out.push(detail_stage_bar("Memory"))
+    }
     out.push("<div class=\"drawer-section\">")
     match expansion {
         .None => {
@@ -2019,7 +2040,11 @@ pub fn render_memory_drawer(message_id: str, offset: u64) -> str needs { sql.Db 
                 out.push("<pre class=\"code-block memory-hit\">${blood_vibe.escape_html(exp.replies_text)}</pre>")
             }
             if exp.next_offset >= 0i64 {
-                out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/memory/${safe_id}?offset=${exp.next_offset}\" hx-target=\"#center-stage\">Next page</button>")
+                if in_drawer {
+                    out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/memory/${safe_id}?offset=${exp.next_offset}&in_drawer=1\" hx-target=\"#drawer-content\">Next page</button>")
+                } else {
+                    out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/memory/${safe_id}?offset=${exp.next_offset}\" hx-target=\"#center-stage\">Next page</button>")
+                }
             }
         }
     }

@@ -1316,10 +1316,12 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         FILE_DRAWER => {
             let query: Map<str, str> = request_query(req)?
             let start: u64 = std.num.parse_u64(form_value(query, "start")) ?? 1u64
-            ok_html(blood_vibe.ui.render_file_drawer(
+            let in_drawer: bool = form_value(query, "in_drawer") == "1"
+            ok_html(blood_vibe.ui.render_file_drawer_mode(
                 form_value(query, "project_id"),
                 form_value(query, "path"),
                 start,
+                in_drawer,
             )?)
         }
         ALERTS => {
@@ -1345,7 +1347,8 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         MEMORY_DRAWER => {
             let query: Map<str, str> = request_query(req)?
             let offset: u64 = std.num.parse_u64(form_value(query, "offset")) ?? 0u64
-            ok_html(blood_vibe.ui.render_memory_drawer(req.param(0u64) ?? "", offset))
+            let in_drawer: bool = form_value(query, "in_drawer") == "1"
+            ok_html(blood_vibe.ui.render_memory_drawer_mode(req.param(0u64) ?? "", offset, in_drawer))
         }
         JOB_DRAWER => job_drawer(req.param(0u64) ?? "")?,
         CANCEL_JOB => cancel_job(req.param(0u64) ?? "", now_ms)?,

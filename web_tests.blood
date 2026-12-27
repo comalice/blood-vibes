@@ -144,3 +144,15 @@ test "health and response helpers use exact content types" {
     assert json.content_type == "application/json; charset=utf-8"
     assert json.body == http.Body.Text("{\"ok\":true,\"app\":\"blood-vibe\"}")
 }
+
+test "shell scripts keep filters, copy, and top-bar tab sync robust" {
+    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0)
+    assert html.contains("var wrap = btn.closest('.md-code-wrap')")
+    assert html.contains("document.execCommand('copy')")
+    assert html.contains("input.closest('.drawer-section') || input.closest('.rail-section') || document")
+    assert html.contains("window.bvLastSessionId = '';")
+    assert html.contains("bvActivateRailTab('chats');")
+    assert html.contains("toggleLabel.textContent = hidden ? 'Show' : 'Hide'")
+    assert html.contains("function bvCopyCode(btn)")
+    assert html.contains("function bvFilterList(input)")
+}

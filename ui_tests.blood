@@ -1110,3 +1110,69 @@ test "render_file_drawer loads independent 200-line windows" {
         assert !second.contains("Load next 200 lines")
     }
 }
+
+test "render_files_stage tags files and folders for the live filter and previews in drawer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.write_text("/proj/src/main.blood", "a\nb\n")?
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/proj"))? == 1
+
+        let html: str = render_files_stage("p-1")?
+        assert html.contains("oninput=\"bvFilterList(this)\"")
+        assert html.contains("class=\"rail-list-item\" data-file-path=\"src/main.blood\"")
+        assert html.contains("class=\"rail-list-item muted monospace\" data-file-path=\"src/\"")
+        assert html.contains("hx-get=\"/drawer/file?project_id=p-1&path=src%2Fmain.blood&in_drawer=1\" hx-target=\"#drawer-content\"")
+    }
+}
+
+test "render_file_drawer_mode in the drawer drops the bar and paginates into the drawer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/proj/dir")?
+        let content: str = ""
+        for line in 1..=205u64 {
+            content.push("line ${line}\n")
+        }
+        std.sys.write_text("/proj/dir/note.txt", content)?
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/proj"))? == 1
+
+        let in_drawer: str = render_file_drawer_mode("p-1", "dir/note.txt", 1u64, true)?
+        assert !in_drawer.contains("detail-stage-bar")
+        assert !in_drawer.contains("bvReturnToChat()")
+        assert in_drawer.contains("hx-get=\"/drawer/file?project_id=p-1&path=dir%2Fnote.txt&start=201&in_drawer=1\" hx-target=\"#drawer-content\"")
+        assert !in_drawer.contains("hx-target=\"#center-stage\">Load next 200 lines")
+    }
+}
+
+test "render_memory_stage preview-in-drawer targets the drawer with in_drawer" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_session(make_session("s-1", "p-1", "Alpha chat", "gpt"))? == 1
+        assert blood_vibe.store.create_message(make_message("m-1", "s-1", "user", "alpha beta gamma"))? == 1
+
+        let html: str = render_memory_stage("p-1", "alpha", false)?
+        assert html.contains("/drawer/memory/m-1?in_drawer=1\" hx-target=\"#drawer-content\"")
+        assert html.contains("Preview in drawer")
+    }
+}
+
+test "render_memory_drawer_mode in the drawer drops the bar and pages into the drawer" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_session(make_session("s-1", "p-1", "Alpha", "gpt"))? == 1
+        let long_content: str = ""
+        let i: u64 = 0
+        while i < 200u64 {
+            long_content.push("0123456789")
+            i += 1
+        }
+        assert blood_vibe.store.create_message(make_message("m-1", "s-1", "user", long_content))? == 1
+
+        let in_drawer: str = render_memory_drawer_mode("m-1", 0u64, true)
+        assert !in_drawer.contains("detail-stage-bar")
+        assert !in_drawer.contains("bvReturnToChat()")
+        assert in_drawer.contains("/drawer/memory/m-1?offset=")
+        assert in_drawer.contains("&in_drawer=1\" hx-target=\"#drawer-content\">Next page</button>")
+    }
+}
