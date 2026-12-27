@@ -139,6 +139,7 @@ pub fn render_shell(
         <link rel="stylesheet" href="/assets/app.css">
         <script defer src="/assets/htmx.min.js"></script>
         <script defer src="/assets/sse.js"></script>
+        <script defer src="/assets/marked.min.js"></script>
     </head>
     <body>
         <div id="app-shell" class="app-shell" data-theme="dark" data-project-id="${safe_project_id}">
@@ -605,6 +606,87 @@ pub fn render_shell(
             bvClearThinking();
             bvShowNotice("Unable to reach blood-vibe server. Check that the service is running and try again.", true);
         });
+        function bvToggleFileMd(btn, mode) {
+            var section = btn.closest('.drawer-section');
+            if (!section) return;
+            var rendered = section.querySelector('[data-md-pane="rendered"]');
+            var raw = section.querySelector('[data-md-pane="raw"]');
+            if (rendered) rendered.style.display = mode === 'rendered' ? '' : 'none';
+            if (raw) raw.style.display = mode === 'raw' ? '' : 'none';
+            var group = btn.closest('.md-view-toggle');
+            if (group) {
+                var btns = group.querySelectorAll('button');
+                for (var i = 0; i < btns.length; i++) {
+                    var active = btns[i].getAttribute('data-md-mode') === mode;
+                    btns[i].classList.toggle('button-primary', active);
+                    btns[i].classList.toggle('button-secondary', !active);
+                }
+            }
+        }
+        function bvRenderMarkdown(root) {
+            if (!window.marked || typeof window.marked.parse !== 'function') return;
+            var scope = root && root.querySelectorAll ? root : document;
+            var nodes = scope.querySelectorAll('.md-prose');
+            if (!nodes.length) return;
+            var renderer = new window.marked.Renderer();
+            renderer.html = function(token) {
+                var raw = typeof token === 'string' ? token : (token && token.raw ? token.raw : '');
+                return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            };
+            renderer.link = function(href, title, text) {
+                var safeHref = typeof href === 'string' ? href : (href && href.href ? href.href : '');
+                var safeText = typeof href === 'object' && href && href.text ? href.text : (text || safeHref);
+                var safeTitle = typeof href === 'object' && href && href.title ? href.title : (title || '');
+                if (!new RegExp('^(https?://|mailto:|/|#)', 'i').test(safeHref)) {
+                    return '<span>' + safeText + '</span>';
+                }
+                var t = safeTitle ? ' title="' + safeTitle.replace(/"/g, '&quot;') + '"' : '';
+                return '<a href="' + safeHref.replace(/"/g, '&quot;') + '"' + t + ' target="_blank" rel="noopener noreferrer">' + safeText + '</a>';
+            };
+            for (var i = 0; i < nodes.length; i++) {
+                var box = nodes[i];
+                if (box.getAttribute('data-md-done') === '1') continue;
+                var src = box.querySelector('textarea.md-source');
+                var target = box.querySelector('.md-rendered') || box;
+                if (!src) continue;
+                try {
+                    target.innerHTML = window.marked.parse(src.value || '', { gfm: true, breaks: true, renderer: renderer });
+                    var pres = target.querySelectorAll('pre');
+                    for (var j = 0; j < pres.length; j++) {
+                        var pre = pres[j];
+                        if (pre.parentElement && pre.parentElement.classList.contains('md-code-wrap')) continue;
+                        pre.classList.add('code-block');
+                        var codeEl = pre.querySelector('code');
+                        var lang = '';
+                        if (codeEl && codeEl.className) {
+                            var m = codeEl.className.match(/language-([a-zA-Z0-9_+-]+)/);
+                            if (m) lang = m[1];
+                        }
+                        var wrap = document.createElement('div');
+                        wrap.className = 'md-code-wrap';
+                        var bar = document.createElement('div');
+                        bar.className = 'md-code-bar';
+                        var badge = document.createElement('span');
+                        badge.className = 'md-code-lang';
+                        badge.textContent = lang || 'code';
+                        var copyBtn = document.createElement('button');
+                        copyBtn.type = 'button';
+                        copyBtn.className = 'button button-small button-ghost md-copy-btn';
+                        copyBtn.textContent = 'Copy';
+                        copyBtn.setAttribute('onclick', 'bvCopyCode(this)');
+                        bar.appendChild(badge);
+                        bar.appendChild(copyBtn);
+                        pre.parentNode.insertBefore(wrap, pre);
+                        wrap.appendChild(bar);
+                        wrap.appendChild(pre);
+                    }
+                    box.setAttribute('data-md-done', '1');
+                } catch (e) {}
+            }
+        }
+        document.addEventListener('DOMContentLoaded', function() { bvRenderMarkdown(document); });
+        document.body.addEventListener('htmx:afterSwap', function(e) { bvRenderMarkdown(e.target || document); });
+        document.body.addEventListener('htmx:oobAfterSwap', function(e) { bvRenderMarkdown(e.target || document); });
         function bvCopyCode(btn) {
             if (!navigator.clipboard || !btn.parentElement) return;
             var code = btn.parentElement.querySelector('pre code');
@@ -671,7 +753,7 @@ pub fn render_health_json() -> str {
 
 /// Serves an exact allowlisted asset name; request paths never reach the filesystem.
 pub fn static_asset_response(path: str) -> http.Response needs { std.sys.Fs } {
-    let content_type: str = if path == "htmx.min.js" || path == "sse.js" {
+    let content_type: str = if path == "htmx.min.js" || path == "sse.js" || path == "marked.min.js" {
         "application/javascript; charset=utf-8"
     } else if path == "app.css" {
         "text/css; charset=utf-8"

@@ -1393,7 +1393,11 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
                     }
                     out.push("<div class=\"message message-assistant\"><div class=\"assistant-row\">${small_brand}<div class=\"assistant-content\"><div class=\"assistant-header\"><span class=\"assistant-name\">blood-vibe</span><span class=\"assistant-role\">Assistant</span></div>")
                     if !msg.content.trim().is_empty() {
-                        out.push("<div class=\"assistant-prose\">${assistant_prose}</div>")
+                        if msg.role == "assistant" {
+                            out.push("<div class=\"assistant-prose md-prose\"><textarea class=\"md-source\" hidden>${safe_content}</textarea><div class=\"md-rendered\">${assistant_prose}</div></div>")
+                        } else {
+                            out.push("<div class=\"assistant-prose\">${assistant_prose}</div>")
+                        }
                     }
                     if msg.role == "tool" {
                         let terminal_icon: str = blood_vibe.icon_sized("terminal", 14u64)
@@ -1762,8 +1766,15 @@ pub fn render_file_drawer(project_id: str, rel_path: str, start_line: u64) -> st
         .Some(proj) => {
             let safe_path: str = blood_vibe.escape_html(rel_path)
             let safe_js_path: str = blood_vibe.escape_html(js_quote(rel_path))
-            out.push("<h3 class=\"drawer-title monospace\">${safe_path}</h3>")
+            let is_markdown: bool = rel_path.ends_with(".md") || rel_path.ends_with(".MD") || rel_path.ends_with(".markdown")
+            out.push("<div class=\"card-actions\" style=\"justify-content:space-between;align-items:center\">")
+            out.push("<h3 class=\"drawer-title monospace\" style=\"margin:0\">${safe_path}</h3>")
+            out.push("<div class=\"card-actions\">")
+            if is_markdown {
+                out.push("<div class=\"md-view-toggle\" role=\"group\" aria-label=\"Markdown view mode\"><button type=\"button\" class=\"button button-small button-primary\" data-md-mode=\"rendered\" onclick=\"bvToggleFileMd(this,'rendered')\">Rendered</button><button type=\"button\" class=\"button button-small button-secondary\" data-md-mode=\"raw\" onclick=\"bvToggleFileMd(this,'raw')\">Raw</button></div>")
+            }
             out.push("<button type=\"button\" class=\"button button-small button-secondary\" onclick=\"bvAttachFile('${safe_js_path}')\">Attach to chat</button>")
+            out.push("</div></div>")
             let content: str = try {
                 blood_vibe.tools_fs.read_file(proj.root_path, rel_path, start, start + 199u64, false)?
             } catch {
@@ -1776,6 +1787,19 @@ pub fn render_file_drawer(project_id: str, rel_path: str, start_line: u64) -> st
                     "No lines at this offset.".clone()
                 }
                 out.push("<p class=\"empty-state\">${message}</p>")
+            } else if is_markdown {
+                let raw_lines: Vec<str> = []
+                for line in content.lines() {
+                    let (_, text) = split_once(line, "\t")
+                    raw_lines.push(text)
+                }
+                let raw_md: str = std.text.join(raw_lines, "\n")
+                let safe_raw_md: str = blood_vibe.escape_html(raw_md.clone())
+                let fallback_md: str = render_markdown_html(raw_md)
+                out.push("<div class=\"md-file-wrap\">")
+                out.push("<div class=\"md-file-card md-prose\" data-md-pane=\"rendered\"><textarea class=\"md-source\" hidden>${safe_raw_md}</textarea><div class=\"md-rendered\">${fallback_md}</div></div>")
+                out.push("<pre class=\"code-block\" data-md-pane=\"raw\" style=\"display:none\">${blood_vibe.escape_html(content)}</pre>")
+                out.push("</div>")
             } else {
                 out.push("<pre class=\"code-block\">${blood_vibe.escape_html(content)}</pre>")
             }

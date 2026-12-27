@@ -533,7 +533,8 @@ test "render_session_stage renders assistant Markdown as clean prose" {
         assert blood_vibe.store.create_session(make_session("s-1", "", "Markdown", "gpt"))? == 1
         assert blood_vibe.store.create_message(make_message("m-1", "s-1", "assistant", "# Answer\nUse **bold** and `<tag>`."))? == 1
         let html: str = render_session_stage("s-1")?
-        assert html.contains("class=\"assistant-prose\"")
+        assert html.contains("class=\"assistant-prose md-prose\"")
+        assert html.contains("class=\"md-source\"")
         assert !html.contains("message-content assistant-prose")
         assert html.contains("<h1>Answer</h1>")
         assert html.contains("<strong>bold</strong>")
