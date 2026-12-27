@@ -263,18 +263,42 @@ priv fn checked_attr(value: i64) -> str {
     }
 }
 
+priv fn project_crumb_label(project_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    if project_id.is_empty() {
+        return "General".clone()
+    }
+    if blood_vibe.store.get_project(project_id)? is .Some(project) {
+        return project.name.clone()
+    }
+    "General".clone()
+}
+
+/// Renders the full-width top breadcrumb bar (`<Project> › <Pane Title>`)
+/// with a 1-click `← Return to Chat` button on the right.
+pub fn detail_stage_bar_for(project_id: str, project_label: str, pane_title: str) -> str {
+    let safe_project: str = blood_vibe.escape_html(project_label)
+    let safe_title: str = blood_vibe.escape_html(pane_title)
+    let overview_route: str = if project_id.is_empty() {
+        "/projects/general".clone()
+    } else {
+        let safe_pid: str = blood_vibe.escape_html(project_id)
+        "/projects/${safe_pid}"
+    }
+    "<div class=\"detail-stage-bar\"><nav class=\"stage-breadcrumbs\" aria-label=\"Breadcrumb\"><button type=\"button\" class=\"crumb-link\" hx-get=\"${overview_route}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">${safe_project}</button><span class=\"crumb-sep\" aria-hidden=\"true\">›</span><span class=\"crumb-current\">${safe_title}</span></nav><button type=\"button\" class=\"button button-small button-primary detail-return-button\" onclick=\"bvReturnToChat()\">← Return to Chat</button></div>"
+}
+
 /// Opens every full-width detail view (file, workflow, job, memory) with one
 /// obvious click back to the chat the user was last reading.
 pub fn detail_stage_bar(kind: str) -> str {
-    let safe_kind: str = blood_vibe.escape_html(kind)
-    "<div class=\"detail-stage-bar\"><button type=\"button\" class=\"button button-small button-primary detail-return-button\" onclick=\"bvReturnToChat()\">← Return to Chat</button><span class=\"detail-stage-kind\">${safe_kind}</span></div>"
+    detail_stage_bar_for("", "Workspace", kind)
 }
 
 /// Full-width Files workspace shown in `#center-stage` (Option 2: sidebar stays
 /// on Chats; main pane owns the full project file list & viewer, with optional
 /// RHS slide-out drawer preview).
 pub fn render_files_stage(project_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let bar: str = detail_stage_bar("Files")
+    let project_label: str = project_crumb_label(project_id.clone())?
+    let bar: str = detail_stage_bar_for(project_id.clone(), project_label, "Files")
     let out: str = ""
     out.push("<section class=\"center-pane\">")
     out.push(bar)
@@ -333,8 +357,9 @@ pub fn render_files_stage(project_id: str) -> str needs { sql.Db, std.sys.Fs } f
 /// Full-width Runs & Workflows stage shown in `#center-stage` when the user
 /// clicks the Runs nav button or the Workflows button.
 pub fn render_runs_stage(project_id: str, session_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let body: str = render_rail_runs_for(project_id, session_id)?
-    let bar: str = detail_stage_bar("Runs & Workflows")
+    let project_label: str = project_crumb_label(project_id.clone())?
+    let body: str = render_rail_runs_for(project_id.clone(), session_id)?
+    let bar: str = detail_stage_bar_for(project_id, project_label, "Runs & Workflows")
     "<section class=\"center-pane\">${bar}<div class=\"drawer-section\">${body}</div></section>"
 }
 
@@ -354,9 +379,10 @@ pub fn render_memory_stage(project_id: str, query: str, all_projects: bool) -> s
     } else {
         "Active Workspace".clone()
     }
+    let crumb_project: str = if all_projects { "All Projects".clone() } else { project_crumb_label(project_id.clone())? }
     let out: str = ""
     out.push("<section class=\"center-pane\">")
-    out.push(detail_stage_bar("Memory"))
+    out.push(detail_stage_bar_for(project_id.clone(), crumb_project, "Memory"))
     out.push("<div class=\"drawer-section\">")
     out.push("<h2>Session Memory — ${scope_label}</h2>")
     out.push("<form class=\"card\" hx-get=\"/workspace/memory\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\" style=\"padding:16px;display:flex;flex-direction:column;gap:10px\">")
@@ -1722,11 +1748,12 @@ pub fn render_welcome_stage() -> str {
 // ---------------------------------------------------------------------------
 
 pub fn render_file_drawer(project_id: str, rel_path: str, start_line: u64) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let found: Option<blood_vibe.store.Project> = blood_vibe.store.get_project(project_id)?
+    let found: Option<blood_vibe.store.Project> = blood_vibe.store.get_project(project_id.clone())?
+    let project_label: str = if found is .Some(p) { p.name.clone() } else { "General".clone() }
     let start: u64 = if start_line == 0u64 { 1u64 } else { start_line }
     let out: str = ""
     out.push("<div class=\"detail-stage\">")
-    out.push(detail_stage_bar("File"))
+    out.push(detail_stage_bar_for(project_id, project_label, "Files › ${rel_path}"))
     out.push("<div class=\"drawer-section\">")
     match found {
         .None => {
@@ -1874,9 +1901,14 @@ pub fn render_alerts_drawer() -> str needs { sql.Db } fails { sql.Error } {
 pub fn render_workflow_drawer(run_id: str) -> str needs { sql.Db } fails { sql.Error } {
     let found: Option<blood_vibe.store.WorkflowRun> = blood_vibe.store.get_workflow_run(run_id)?
     let flow_icon: str = blood_vibe.icon_sized("flow", 14u64)
+    let (crumb_pid, crumb_label, crumb_title): (str, str, str) = if found is .Some(r) {
+        (r.project_id.clone(), project_crumb_label(r.project_id.clone())?, "Runs › ${r.workflow_name}")
+    } else {
+        ("".clone(), "Workspace".clone(), "Workflow".clone())
+    }
     let out: str = ""
     out.push("<div class=\"detail-stage\">")
-    out.push(detail_stage_bar("Workflow"))
+    out.push(detail_stage_bar_for(crumb_pid, crumb_label, crumb_title))
     out.push("<div class=\"drawer-section\">")
     match found {
         .None => {
