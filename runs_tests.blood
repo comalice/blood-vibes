@@ -1,0 +1,336 @@
+/// Slice 5 tests: idempotent background jobs, the schedule/alert tick loop, the
+/// built-in + project workflow loaders, and one full custom statechart run.
+namespace blood_vibe.runs;
+
+// ---------------------------------------------------------------------------
+// Managed jobs
+// ---------------------------------------------------------------------------
+
+test "job_launch runs a shell command, writes a log, alerts, and is idempotent" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-job-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let log_dir: str = tmp.join("logs")?
+        let shell: str = if std.os.target() is .Windows { "cmd.exe" } else { "" }
+        let command: str = if std.os.target() is .Windows { "echo job-output" } else { "printf job-output" }
+
+        let job: blood_vibe.store.Job = job_launch(
+            "job-1",
+            "p1",
+            "s1",
+            "grp",
+            command,
+            shell,
+            root,
+            log_dir,
+            "please wake",
+            1000i64,
+        )?
+        assert job.status == "succeeded"
+        assert job.exit_code == 0i64
+        assert job.finished_at == 1000i64
+        assert job.log_path == std.path.join(log_dir, "job-1.log")
+        assert std.sys.Fs.read_text(job.log_path.clone())?.contains("job-output")
+
+        let alerts: Vec<blood_vibe.store.Alert> = blood_vibe.store.list_alerts()?
+        assert alerts.len() == 1u64
+        assert alerts[0].kind == "job"
+        assert alerts[0].title == "Job finished: grp"
+        assert alerts[0].body == "please wake"
+
+        let again: blood_vibe.store.Job = job_launch(
+            "job-1",
+            "p1",
+            "s1",
+            "grp",
+            command,
+            shell,
+            root,
+            log_dir,
+            "different prompt",
+            2000i64,
+        )?
+        assert again.created_at == 1000i64
+        assert again.wake_prompt == "please wake"
+        assert blood_vibe.store.list_jobs()?.len() == 1u64
+        assert blood_vibe.store.list_alerts()?.len() == 1u64
+    }
+}
+
+test "job_launch records a nonzero exit code as failed" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-job-fail-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let shell: str = if std.os.target() is .Windows { "cmd.exe" } else { "" }
+        let command: str = if std.os.target() is .Windows { "exit /b 4" } else { "exit 4" }
+
+        let job: blood_vibe.store.Job = job_launch(
+            "job-fail",
+            "p1",
+            "",
+            "grp-fail",
+            command,
+            shell,
+            root,
+            "",
+            "",
+            3000i64,
+        )?
+        assert job.status == "failed"
+        assert job.exit_code == 4i64
+        assert blood_vibe.store.list_alerts()?.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schedules & alerts
+// ---------------------------------------------------------------------------
+
+test "parse_delay_ms understands relative units and recurring names" {
+    assert parse_delay_ms("30s")? == 30_000i64
+    assert parse_delay_ms("5m")? == 300_000i64
+    assert parse_delay_ms("2h")? == 7_200_000i64
+    assert parse_delay_ms("1d")? == 86_400_000i64
+    assert parse_delay_ms("hourly")? == 3_600_000i64
+    assert parse_delay_ms("daily")? == 86_400_000i64
+    assert parse_delay_ms("weekly")? == 604_800_000i64
+    assert !is_recurring("30s")
+    assert !is_recurring("2h")
+    assert is_recurring("hourly")
+    assert is_recurring("daily")
+    assert is_recurring("weekly")
+
+    let bad: Result<i64, RunsError> = try parse_delay_ms("nope")
+    assert bad is .Err(.BadSpec(_))
+    let empty: Result<i64, RunsError> = try parse_delay_ms("")
+    assert empty is .Err(.BadSpec(_))
+}
+
+test "schedule_create and tick_due_schedules fire one-shot and recurring items" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+
+        let once: blood_vibe.store.Schedule = schedule_create(
+            "once",
+            "notification",
+            "p1",
+            "s1",
+            "10s",
+            "Once",
+            "body-once",
+            "",
+            1000i64,
+        )?
+        assert once.next_run_ms == 11_000i64
+        assert once.active == 1i64
+
+        let recurring: blood_vibe.store.Schedule = schedule_create(
+            "recur",
+            "wake",
+            "p1",
+            "s1",
+            "hourly",
+            "Recur",
+            "body-recur",
+            "m1",
+            1000i64,
+        )?
+        assert recurring.next_run_ms == 3_601_000i64
+
+        let early: Vec<blood_vibe.store.Alert> = tick_due_schedules(5_000i64)?
+        assert early.len() == 0u64
+
+        let fired: Vec<blood_vibe.store.Alert> = tick_due_schedules(20_000i64)?
+        assert fired.len() == 1u64
+        assert fired[0].id == "once:11000"
+        assert fired[0].title == "Once"
+        assert fired[0].body == "body-once"
+        assert blood_vibe.store.get_schedule("once")? is .Some(s) && s.active == 0i64
+
+        let advanced: Vec<blood_vibe.store.Alert> = tick_due_schedules(4_000_000i64)?
+        assert advanced.len() == 1u64
+        assert advanced[0].id == "recur:3601000"
+        assert advanced[0].kind == "wake"
+        assert blood_vibe.store.get_schedule("recur")? is .Some(s) && s.active == 1i64 && s.next_run_ms == 7_600_000i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workflow definitions
+// ---------------------------------------------------------------------------
+
+test "builtin preset parses cleanly" {
+    let preset: WorkflowDef = parse_workflow_def(builtin_preset_json())?
+    assert preset.id == "diagnose-implement-review"
+    assert preset.initial == "diagnose"
+    assert preset.states.len() == 7u64
+    assert preset.states[0].name == "diagnose"
+    assert preset.states[0].kind == "agent"
+    assert preset.states[1].name == "approve"
+    assert preset.states[1].kind == "approval"
+    assert preset.states[1].on_approve == "implement"
+    assert preset.states[1].on_reject == "cancelled"
+}
+
+test "parse_workflow_def rejects malformed text and missing fields" {
+    let broken: Result<WorkflowDef, RunsError> = try parse_workflow_def("not json")
+    assert broken is .Err(.BadJson(_))
+    let missing: Result<WorkflowDef, RunsError> = try parse_workflow_def("{\"name\":\"x\"}")
+    assert missing is .Err(.BadSpec(_))
+}
+
+test "load_workflows returns the preset plus a project JSON workflow" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-workflows-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let workflows_dir: str = std.path.join(std.path.join(root, ".agents"), "workflows")
+        std.sys.Fs.make_dir_all(workflows_dir.clone())?
+        std.sys.write_text(
+            std.path.join(workflows_dir, "custom.json"),
+            """
+{
+  "id": "custom",
+  "name": "Custom",
+  "initial": "only",
+  "states": [ { "name": "only", "kind": "terminal" } ]
+}
+""",
+        )?
+
+        let loaded: Vec<WorkflowDef> = load_workflows(root, "")
+        assert loaded.len() == 2u64
+        assert loaded[0].id == "diagnose-implement-review"
+        assert loaded[1].id == "custom"
+    }
+}
+
+test "load_workflows ignores a missing or malformed workflow directory" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-workflows-miss-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let workflows_dir: str = std.path.join(std.path.join(root, ".agents"), "workflows")
+        std.sys.Fs.make_dir_all(workflows_dir.clone())?
+        std.sys.write_text(std.path.join(workflows_dir, "broken.json"), "{ not json")?
+        let loaded: Vec<WorkflowDef> = load_workflows(root, "")
+        assert loaded.len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Template rendering
+// ---------------------------------------------------------------------------
+
+test "render_template substitutes known keys and drops unknown ones" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("task", "fix the bug")
+    vars.insert("step1.output", "hello\n")
+    assert render_template("Task: {{task}}!", vars) == "Task: fix the bug!"
+    assert render_template("{{missing}}x", vars) == "x"
+    assert render_template("out={{step1.output}}", vars) == "out=hello\n"
+    assert render_template("no placeholders", vars) == "no placeholders"
+    assert render_template("stray {{open", vars) == "stray {{open"
+}
+
+// ---------------------------------------------------------------------------
+// Full workflow execution
+// ---------------------------------------------------------------------------
+
+test "custom workflow runs shell, pauses for approval, resumes, and completes" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-wf-run-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let shell: str = if std.os.target() is .Windows { "cmd.exe" } else { "" }
+        let def_json: str = """
+{
+  "id": "custom-flow",
+  "name": "Custom Flow",
+  "initial": "step1",
+  "states": [
+    { "name": "step1", "kind": "shell", "command": "echo hello-from-step1", "on_success": "gate", "on_fail": "failed" },
+    { "name": "gate", "kind": "approval", "on_approve": "step2", "on_reject": "cancelled" },
+    { "name": "step2", "kind": "shell", "command": "echo got-{{step1.output}}", "on_success": "completed", "on_fail": "failed" },
+    { "name": "completed", "kind": "terminal" },
+    { "name": "failed", "kind": "terminal" },
+    { "name": "cancelled", "kind": "terminal" }
+  ]
+}
+"""
+
+        let run: blood_vibe.store.WorkflowRun = workflow_launch(
+            "run-1",
+            "p1",
+            "s1",
+            def_json,
+            "{}",
+            "",
+            1000i64,
+        )?
+        assert run.current_state == "step1"
+        assert run.status == "running"
+        assert run.workflow_name == "Custom Flow"
+
+        let after_step1: blood_vibe.store.WorkflowRun = workflow_step("run-1", root, shell, 2000i64)?
+        assert after_step1.current_state == "gate"
+        assert after_step1.status == "running"
+        let context1: Map<str, str> = std.json.decode<Map<str, str>>(after_step1.context_json.clone())?
+        let output1: str = context1.get("step1.output")?
+        assert output1.contains("hello-from-step1")
+
+        let gate: blood_vibe.store.WorkflowRun = workflow_step("run-1", root, shell, 3000i64)?
+        assert gate.status == "awaiting_approval"
+        assert gate.current_state == "gate"
+        let alerts: Vec<blood_vibe.store.Alert> = blood_vibe.store.list_alerts()?
+        assert alerts.len() == 1u64
+        assert alerts[0].kind == "workflow"
+        assert alerts[0].title == "Workflow approval needed: Custom Flow"
+        assert blood_vibe.store.list_pending_approvals()?.len() == 1u64
+
+        let approved: blood_vibe.store.WorkflowRun = workflow_send_event("run-1", "approve", 4000i64)?
+        assert approved.status == "running"
+        assert approved.current_state == "step2"
+
+        let after_step2: blood_vibe.store.WorkflowRun = workflow_step("run-1", root, shell, 5000i64)?
+        assert after_step2.current_state == "completed"
+        assert after_step2.status == "running"
+        let context2: Map<str, str> = std.json.decode<Map<str, str>>(after_step2.context_json.clone())?
+        let output2: str = context2.get("step2.output")?
+        assert output2.contains("got-hello-from-step1")
+
+        let done: blood_vibe.store.WorkflowRun = workflow_step("run-1", root, shell, 6000i64)?
+        assert done.status == "completed"
+        assert done.current_state == "completed"
+    }
+}
+
+test "workflow_send_event rejects an unrecognized event" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let def_json: str = """
+{"id":"e","name":"E","initial":"only","states":[{"name":"only","kind":"terminal"}]}
+"""
+        let _ = workflow_launch("run-event", "p1", "", def_json, "{}", "", 1i64)?
+        let bad: Result<blood_vibe.store.WorkflowRun, RunsError> = try {
+            let r = workflow_send_event("run-event", "bogus", 2i64)?
+            .Ok(r)
+        } catch {
+            err => .Err(err),
+        }
+        assert bad is .Err(.BadSpec(_))
+
+        let missing: Result<blood_vibe.store.WorkflowRun, RunsError> = try {
+            let r = workflow_send_event("nope", "cancel", 3i64)?
+            .Ok(r)
+        } catch {
+            err => .Err(err),
+        }
+        assert missing is .Err(.NotFound(_))
+    }
+}

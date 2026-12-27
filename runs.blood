@@ -1,0 +1,746 @@
+/// Slice 5: managed background jobs, durable schedules & alerts, and the custom
+/// JSON statechart workflow engine.
+///
+/// The store owns persistence; this module owns the orchestration around it.
+/// Jobs are idempotent by `id`, schedules advance or deactivate on each tick,
+/// and workflows are interpreted from a small JSON state machine that a project
+/// can drop into `<root>/.agents/workflows/*.json` (or the global directory).
+namespace blood_vibe.runs;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Every failure surfaced by the runs module. Each variant keeps a short,
+/// human-readable message so the UI can show it directly.
+@derive(Eq, Show)
+pub enum RunsError {
+    NotFound(str)
+    BadSpec(str)
+    BadJson(str)
+    Store(str)
+    Io(str)
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+/// `haystack.find(needle)` as an `Option`, so template scanning can loop.
+priv fn find_sub(haystack: str, needle: str) -> Option<u64> {
+    try {
+        let at = haystack.find(needle)?
+        .Some(at)
+    } catch {
+        err => .None,
+    }
+}
+
+/// Loads a workflow run or fails `NotFound`.
+priv fn reload_run(id: str) -> blood_vibe.store.WorkflowRun needs { sql.Db } fails { RunsError } {
+    let found: Option<blood_vibe.store.WorkflowRun> = try {
+        blood_vibe.store.get_workflow_run(id)?
+    } catch {
+        err => fail .Store("get_workflow_run: ${err}"),
+    }
+    match found {
+        .Some(r) => r.clone(),
+        .None => fail .NotFound("workflow run not found: ${id}"),
+    }
+}
+
+/// Loads a job or fails `NotFound`.
+priv fn reload_job(id: str) -> blood_vibe.store.Job needs { sql.Db } fails { RunsError } {
+    let found: Option<blood_vibe.store.Job> = try {
+        blood_vibe.store.get_job(id)?
+    } catch {
+        err => fail .Store("get_job: ${err}"),
+    }
+    match found {
+        .Some(j) => j.clone(),
+        .None => fail .NotFound("job not found: ${id}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Managed jobs
+// ---------------------------------------------------------------------------
+
+/// Runs `command` in `cwd` through `shell`, writes a combined stdout/stderr log,
+/// and persists a `store.Job`. Re-launching an `id` that already exists returns
+/// the stored job without running anything again.
+pub fn job_launch(
+    id: str,
+    project_id: str,
+    session_id: str,
+    group_name: str,
+    command: str,
+    shell: str,
+    cwd: str,
+    log_dir: str,
+    wake_prompt: str,
+    now_ms: i64,
+) -> blood_vibe.store.Job
+    needs { sql.Db, std.sys.Fs, std.sys.Process }
+    fails { RunsError }
+{
+    let existing: Option<blood_vibe.store.Job> = try {
+        blood_vibe.store.get_job(id)?
+    } catch {
+        err => fail .Store("get_job: ${err}"),
+    }
+    if existing is .Some(j) {
+        return j.clone()
+    }
+
+    if !log_dir.is_empty() {
+        let _made: () = try {
+            std.sys.Fs.make_dir_all(log_dir)?
+        } catch {
+            err => fail .Io("make_dir_all ${log_dir}: ${err}"),
+        }
+    }
+
+    let result: blood_vibe.tools_exec.ShellResult = try {
+        blood_vibe.tools_exec.run_shell(cwd, shell, command)?
+    } catch {
+        err => fail .Io("run_shell: ${err}"),
+    }
+
+    let log_path: str = std.path.join(log_dir, "${id}.log")
+    let log_text: str = result.stdout.clone()
+    log_text.push(result.stderr)
+    let _wrote: () = try {
+        std.sys.write_text(log_path.clone(), log_text)?
+    } catch {
+        err => fail .Io("write log ${log_path}: ${err}"),
+    }
+
+    let status: str = if result.exit_code == 0i64 { "succeeded" } else { "failed" }
+    let args: Vec<str> = [command.clone()]
+    let job: blood_vibe.store.Job = blood_vibe.store.Job {
+        id: id.clone(),
+        project_id: project_id.clone(),
+        session_id: session_id.clone(),
+        group_name: group_name.clone(),
+        argv_json: std.json.encode<Vec<str>>(args),
+        cwd: cwd.clone(),
+        status: status.clone(),
+        exit_code: result.exit_code,
+        log_path: log_path.clone(),
+        wake_prompt: wake_prompt.clone(),
+        created_at: now_ms,
+        finished_at: now_ms,
+    }
+    let _created: i64 = try {
+        blood_vibe.store.create_job(job.clone())?
+    } catch {
+        err => fail .Store("create_job: ${err}"),
+    }
+
+    if !wake_prompt.is_empty() {
+        let alert: blood_vibe.store.Alert = blood_vibe.store.Alert {
+            id: "${id}:wake",
+            project_id: project_id.clone(),
+            session_id: session_id.clone(),
+            kind: "job",
+            title: "Job finished: ${group_name}",
+            body: wake_prompt.clone(),
+            is_read: 0i64,
+            created_at: now_ms,
+        }
+        let _alerted: i64 = try {
+            blood_vibe.store.create_alert(alert)?
+        } catch {
+            err => fail .Store("create_alert: ${err}"),
+        }
+    }
+
+    job
+}
+
+/// Marks a job as cancelled and returns the updated record.
+pub fn job_cancel(id: str, now_ms: i64) -> blood_vibe.store.Job needs { sql.Db } fails { RunsError } {
+    let job: blood_vibe.store.Job = reload_job(id)?
+    let _ = try {
+        blood_vibe.store.set_job_status(id, "cancelled", job.exit_code, now_ms)?
+    } catch {
+        err => fail .Store("set_job_status: ${err}"),
+    }
+    reload_job(id)?
+}
+
+// ---------------------------------------------------------------------------
+// Schedules & alerts
+// ---------------------------------------------------------------------------
+
+/// Parses `"<N>s"`, `"<N>m"`, `"<N>h"`, `"<N>d"`, `"hourly"`, `"daily"` or
+/// `"weekly"` into milliseconds.
+pub fn parse_delay_ms(spec: str) -> i64 fails { RunsError } {
+    if spec == "hourly" {
+        return 3_600_000i64
+    }
+    if spec == "daily" {
+        return 86_400_000i64
+    }
+    if spec == "weekly" {
+        return 604_800_000i64
+    }
+    if spec.is_empty() {
+        fail .BadSpec("empty schedule spec")
+    }
+    let unit: str = spec[spec.len() - 1..spec.len()].clone()
+    let number: str = spec[0..spec.len() - 1].clone()
+    let amount: i64 = try {
+        std.text.parse_i64(number)?
+    } catch {
+        err => fail .BadSpec("invalid schedule spec: ${spec}"),
+    }
+    if amount <= 0i64 {
+        fail .BadSpec("schedule delay must be positive: ${spec}")
+    }
+    let multiplier: i64 = if unit == "s" {
+        1000i64
+    } else if unit == "m" {
+        60_000i64
+    } else if unit == "h" {
+        3_600_000i64
+    } else if unit == "d" {
+        86_400_000i64
+    } else {
+        fail .BadSpec("unknown schedule unit: ${spec}")
+    }
+    amount * multiplier
+}
+
+/// True when `spec` names a repeating schedule rather than a one-shot delay.
+pub fn is_recurring(spec: str) -> bool {
+    spec == "hourly" || spec == "daily" || spec == "weekly"
+}
+
+/// Persists a schedule whose first run fires `parse_delay_ms(spec)` after
+/// `now_ms`.
+pub fn schedule_create(
+    id: str,
+    kind: str,
+    project_id: str,
+    session_id: str,
+    spec: str,
+    title: str,
+    payload: str,
+    model_override: str,
+    now_ms: i64,
+) -> blood_vibe.store.Schedule
+    needs { sql.Db }
+    fails { RunsError }
+{
+    let delay: i64 = parse_delay_ms(spec)?
+    let schedule: blood_vibe.store.Schedule = blood_vibe.store.Schedule {
+        id: id.clone(),
+        kind: kind.clone(),
+        project_id: project_id.clone(),
+        session_id: session_id.clone(),
+        schedule_spec: spec.clone(),
+        next_run_ms: now_ms + delay,
+        title: title.clone(),
+        payload: payload.clone(),
+        model_override: model_override.clone(),
+        active: 1i64,
+    }
+    let _created: i64 = try {
+        blood_vibe.store.create_schedule(schedule.clone())?
+    } catch {
+        err => fail .Store("create_schedule: ${err}"),
+    }
+    schedule
+}
+
+/// Fires every active schedule whose `next_run_ms` has passed: creates an
+/// alert, then advances a recurring schedule or deactivates a one-shot.
+pub fn tick_due_schedules(now_ms: i64) -> Vec<blood_vibe.store.Alert> needs { sql.Db } fails { RunsError } {
+    let schedules: Vec<blood_vibe.store.Schedule> = try {
+        blood_vibe.store.list_active_schedules()?
+    } catch {
+        err => fail .Store("list_active_schedules: ${err}"),
+    }
+    let alerts: Vec<blood_vibe.store.Alert> = []
+    for schedule in schedules {
+        if schedule.next_run_ms > now_ms {
+            continue
+        }
+        let alert: blood_vibe.store.Alert = blood_vibe.store.Alert {
+            id: "${schedule.id}:${schedule.next_run_ms}",
+            project_id: schedule.project_id.clone(),
+            session_id: schedule.session_id.clone(),
+            kind: schedule.kind.clone(),
+            title: schedule.title.clone(),
+            body: schedule.payload.clone(),
+            is_read: 0i64,
+            created_at: now_ms,
+        }
+        let _alerted: i64 = try {
+            blood_vibe.store.create_alert(alert.clone())?
+        } catch {
+            err => fail .Store("create_alert: ${err}"),
+        }
+        alerts.push(alert)
+
+        if is_recurring(schedule.schedule_spec.clone()) {
+            let delay: i64 = parse_delay_ms(schedule.schedule_spec.clone())?
+            let _ = try {
+                blood_vibe.store.set_schedule_next_run(schedule.id.clone(), now_ms + delay)?
+            } catch {
+                err => fail .Store("set_schedule_next_run: ${err}"),
+            }
+        } else {
+            let _ = try {
+                blood_vibe.store.set_schedule_active(schedule.id.clone(), 0i64)?
+            } catch {
+                err => fail .Store("set_schedule_active: ${err}"),
+            }
+        }
+    }
+    alerts
+}
+
+// ---------------------------------------------------------------------------
+// Custom JSON workflow definitions
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct WorkflowStateDef {
+    pub name: str = ""
+    pub kind: str = ""
+    pub command: str = ""
+    pub prompt: str = ""
+    pub max_retries: i64 = 0
+    pub on_success: str = ""
+    pub on_fail: str = ""
+    pub on_approve: str = ""
+    pub on_reject: str = ""
+}
+
+@derive(std.Json)
+pub struct WorkflowDef {
+    pub id: str = ""
+    pub name: str = ""
+    pub initial: str = ""
+    pub states: Vec<WorkflowStateDef> = []
+}
+
+/// The built-in `diagnose-implement-review` statechart, as JSON text.
+pub fn builtin_preset_json() -> str {
+    """
+{
+  "id": "diagnose-implement-review",
+  "name": "Diagnose -> Implement -> Review",
+  "initial": "diagnose",
+  "states": [
+    {
+      "name": "diagnose",
+      "kind": "agent",
+      "prompt": "Diagnose the task: {{input.task}}",
+      "on_success": "approve",
+      "on_fail": "failed"
+    },
+    {
+      "name": "approve",
+      "kind": "approval",
+      "on_approve": "implement",
+      "on_reject": "cancelled"
+    },
+    {
+      "name": "implement",
+      "kind": "agent",
+      "prompt": "Implement the approved plan: {{input.task}}",
+      "on_success": "review",
+      "on_fail": "failed"
+    },
+    {
+      "name": "review",
+      "kind": "agent",
+      "prompt": "Review the implemented changes: {{input.task}}",
+      "on_success": "completed",
+      "on_fail": "failed"
+    },
+    { "name": "completed", "kind": "terminal" },
+    { "name": "failed", "kind": "terminal" },
+    { "name": "cancelled", "kind": "terminal" }
+  ]
+}
+"""
+}
+
+/// Parses a workflow definition and validates its required fields.
+pub fn parse_workflow_def(json_text: str) -> WorkflowDef fails { RunsError } {
+    let def: WorkflowDef = try {
+        std.json.decode<WorkflowDef>(json_text)?
+    } catch {
+        err => fail .BadJson("invalid workflow definition: ${err}"),
+    }
+    if def.id.is_empty() {
+        fail .BadSpec("workflow id must not be empty")
+    }
+    if def.initial.is_empty() {
+        fail .BadSpec("workflow initial state must not be empty")
+    }
+    if def.states.is_empty() {
+        fail .BadSpec("workflow needs at least one state")
+    }
+    def
+}
+
+/// The built-in preset plus every valid `.json` workflow under
+/// `<project_root>/.agents/workflows` and `<global_dir>`. Missing directories
+/// and malformed files are skipped rather than fatal.
+pub fn load_workflows(project_root: str, global_dir: str) -> Vec<WorkflowDef> needs { std.sys.Fs } {
+    let workflows: Vec<WorkflowDef> = []
+    let builtin: WorkflowDef = try {
+        parse_workflow_def(builtin_preset_json())?
+    } catch {
+        err => return []
+    }
+    workflows.push(builtin)
+
+    if !project_root.is_empty() {
+        let agents: str = std.path.join(project_root, ".agents")
+        let workflows_dir: str = std.path.join(agents, "workflows")
+        load_workflows_dir(mut workflows, workflows_dir)
+    }
+    load_workflows_dir(mut workflows, global_dir)
+    workflows
+}
+
+priv fn load_workflows_dir(mut out: Vec<WorkflowDef>, dir: str) -> () needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return
+    }
+    let present: bool = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        err => return
+    }
+    if !present {
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        err => return
+    }
+    for entry in entries {
+        if entry.kind is .Dir {
+            continue
+        }
+        if !entry.name.ends_with(".json") {
+            continue
+        }
+        let path: str = std.path.join(dir, entry.name)
+        let text: str = try {
+            std.sys.Fs.read_text(path.clone())?
+        } catch {
+            err => continue
+        }
+        let def: WorkflowDef = try {
+            parse_workflow_def(text)?
+        } catch {
+            err => continue
+        }
+        out.push(def)
+    }
+}
+
+/// Replaces every `{{key}}` in `tpl` with its value from `vars`. Unknown keys
+/// are removed, and a stray opening delimiter is left verbatim.
+pub fn render_template(tpl: str, vars: Map<str, str>) -> str {
+    let out: str = std.text.with_capacity(256)
+    let rest: str = tpl.clone()
+    loop {
+        let open: Option<u64> = find_sub(rest, "{{")
+        if open is .None {
+            out.push(rest)
+            break
+        }
+        let open_at: u64 = open ?? 0u64
+        let after_open: str = rest[open_at + 2..rest.len()].clone()
+        let close: Option<u64> = find_sub(after_open, "}}")
+        if close is .None {
+            out.push(rest)
+            break
+        }
+        let close_at: u64 = close ?? 0u64
+        out.push(rest[0..open_at])
+        let key: str = after_open[0..close_at].clone()
+        if vars.lookup(key.clone()) is .Some(value) {
+            out.push(value.clone())
+        }
+        rest = after_open[close_at + 2..after_open.len()].clone()
+    }
+    out
+}
+
+/// Decodes a persisted context object, tolerating empty or malformed text.
+priv fn parse_context(json: str) -> Map<str, str> {
+    if json.trim().is_empty() {
+        return Map.new()
+    }
+    try {
+        std.json.decode<Map<str, str>>(json)?
+    } catch {
+        err => Map.new(),
+    }
+}
+
+priv fn find_state(def: WorkflowDef, name: str) -> Option<WorkflowStateDef> {
+    let states: Vec<WorkflowStateDef> = def.states.clone()
+    for state in states {
+        if state.name == name {
+            return .Some(state.clone())
+        }
+    }
+    .None
+}
+
+/// Persists a step's next state and context, then returns the refreshed run.
+priv fn save_step(
+    run: blood_vibe.store.WorkflowRun,
+    next_state: str,
+    context: Map<str, str>,
+    now_ms: i64,
+) -> blood_vibe.store.WorkflowRun
+    needs { sql.Db }
+    fails { RunsError }
+{
+    let context_json: str = std.json.encode<Map<str, str>>(context)
+    let _ = try {
+        blood_vibe.store.update_workflow_run_context(
+            run.id.clone(),
+            next_state,
+            context_json,
+            now_ms,
+        )?
+    } catch {
+        err => fail .Store("update_workflow_run_context: ${err}"),
+    }
+    reload_run(run.id.clone())?
+}
+
+// ---------------------------------------------------------------------------
+// Workflow orchestration
+// ---------------------------------------------------------------------------
+
+/// Persists a new workflow run. Idempotent by `id`: an existing run is returned
+/// untouched.
+pub fn workflow_launch(
+    id: str,
+    project_id: str,
+    session_id: str,
+    def_json: str,
+    initial_context_json: str,
+    wake_prompt: str,
+    now_ms: i64,
+) -> blood_vibe.store.WorkflowRun
+    needs { sql.Db }
+    fails { RunsError }
+{
+    let existing: Option<blood_vibe.store.WorkflowRun> = try {
+        blood_vibe.store.get_workflow_run(id)?
+    } catch {
+        err => fail .Store("get_workflow_run: ${err}"),
+    }
+    if existing is .Some(r) {
+        return r.clone()
+    }
+
+    let def: WorkflowDef = parse_workflow_def(def_json.clone())?
+    let context_json: str = if initial_context_json.trim().is_empty() {
+        "{}".clone()
+    } else {
+        initial_context_json.clone()
+    }
+    let run: blood_vibe.store.WorkflowRun = blood_vibe.store.WorkflowRun {
+        id: id.clone(),
+        project_id: project_id.clone(),
+        session_id: session_id.clone(),
+        workflow_name: def.name.clone(),
+        definition_json: def_json.clone(),
+        current_state: def.initial.clone(),
+        context_json,
+        status: "running",
+        retries_json: "{}",
+        wake_prompt: wake_prompt.clone(),
+        created_at: now_ms,
+        updated_at: now_ms,
+    }
+    let _created: i64 = try {
+        blood_vibe.store.create_workflow_run(run.clone())?
+    } catch {
+        err => fail .Store("create_workflow_run: ${err}"),
+    }
+    run
+}
+
+/// Advances a workflow by one state, interpreting the current state's `kind`.
+pub fn workflow_step(
+    run_id: str,
+    project_root: str,
+    shell: str,
+    now_ms: i64,
+) -> blood_vibe.store.WorkflowRun
+    needs { sql.Db, std.sys.Fs, std.sys.Process }
+    fails { RunsError }
+{
+    let run: blood_vibe.store.WorkflowRun = reload_run(run_id)?
+    let def: WorkflowDef = parse_workflow_def(run.definition_json.clone())?
+    let state_def: WorkflowStateDef = match find_state(def, run.current_state.clone()) {
+        .Some(s) => s,
+        .None => fail .NotFound("unknown workflow state: ${run.current_state}"),
+    }
+
+    if state_def.kind == "shell" {
+        let context: Map<str, str> = parse_context(run.context_json.clone())
+        let command: str = render_template(state_def.command.clone(), context)
+        let result: blood_vibe.tools_exec.ShellResult = try {
+            blood_vibe.tools_exec.run_shell(project_root, shell, command)?
+        } catch {
+            err => fail .Io("workflow shell step: ${err}"),
+        }
+        let output: str = if result.exit_code == 0i64 {
+            result.stdout.clone()
+        } else {
+            result.stderr.clone()
+        }
+        context.insert("${state_def.name}.output", output)
+        let next: str = if result.exit_code == 0i64 {
+            state_def.on_success.clone()
+        } else {
+            state_def.on_fail.clone()
+        }
+        save_step(run, next, context, now_ms)?
+    } else if state_def.kind == "agent" {
+        let context: Map<str, str> = parse_context(run.context_json.clone())
+        let prompt: str = render_template(state_def.prompt.clone(), context)
+        context.insert("${state_def.name}.prompt", prompt)
+        let next: str = if state_def.on_success.is_empty() {
+            "completed".clone()
+        } else {
+            state_def.on_success.clone()
+        }
+        save_step(run, next, context, now_ms)?
+    } else if state_def.kind == "approval" {
+        let _ = try {
+            blood_vibe.store.set_workflow_run_status(
+                run.id.clone(),
+                "awaiting_approval",
+                run.current_state.clone(),
+                now_ms,
+            )?
+        } catch {
+            err => fail .Store("set_workflow_run_status: ${err}"),
+        }
+        let alert: blood_vibe.store.Alert = blood_vibe.store.Alert {
+            id: "${run.id}:approval:${run.current_state}",
+            project_id: run.project_id.clone(),
+            session_id: run.session_id.clone(),
+            kind: "workflow",
+            title: "Workflow approval needed: ${run.workflow_name}",
+            body: run.context_json.clone(),
+            is_read: 0i64,
+            created_at: now_ms,
+        }
+        let _alerted: i64 = try {
+            blood_vibe.store.create_alert(alert)?
+        } catch {
+            err => fail .Store("create_alert: ${err}"),
+        }
+        let pending: blood_vibe.store.PendingApproval = blood_vibe.store.PendingApproval {
+            id: "${run.id}:approval",
+            session_id: run.session_id.clone(),
+            project_id: run.project_id.clone(),
+            kind: "workflow",
+            summary: "Workflow approval needed: ${run.workflow_name}",
+            diff_or_cmd: run.current_state.clone(),
+            payload_json: run.context_json.clone(),
+            status: "pending",
+            created_at: now_ms,
+        }
+        let _pending: i64 = try {
+            blood_vibe.store.create_pending_approval(pending)?
+        } catch {
+            err => fail .Store("create_pending_approval: ${err}"),
+        }
+        reload_run(run.id.clone())?
+    } else if state_def.kind == "terminal" {
+        let _ = try {
+            blood_vibe.store.set_workflow_run_status(
+                run.id.clone(),
+                state_def.name.clone(),
+                state_def.name.clone(),
+                now_ms,
+            )?
+        } catch {
+            err => fail .Store("set_workflow_run_status: ${err}"),
+        }
+        reload_run(run.id.clone())?
+    } else {
+        fail .BadSpec("unknown workflow state kind: ${state_def.kind}")
+    }
+}
+
+/// Handles an approval decision or a cancellation for a paused workflow.
+pub fn workflow_send_event(
+    run_id: str,
+    event: str,
+    now_ms: i64,
+) -> blood_vibe.store.WorkflowRun
+    needs { sql.Db }
+    fails { RunsError }
+{
+    let run: blood_vibe.store.WorkflowRun = reload_run(run_id)?
+    if event == "cancel" {
+        let _ = try {
+            blood_vibe.store.set_workflow_run_status(
+                run.id.clone(),
+                "cancelled",
+                run.current_state.clone(),
+                now_ms,
+            )?
+        } catch {
+            err => fail .Store("set_workflow_run_status: ${err}"),
+        }
+        return reload_run(run.id.clone())?
+    }
+    if event != "approve" && event != "reject" {
+        fail .BadSpec("unknown workflow event: ${event}")
+    }
+
+    let def: WorkflowDef = parse_workflow_def(run.definition_json.clone())?
+    let state_def: WorkflowStateDef = match find_state(def, run.current_state.clone()) {
+        .Some(s) => s,
+        .None => fail .NotFound("unknown workflow state: ${run.current_state}"),
+    }
+    if event == "approve" {
+        let next: str = if state_def.on_approve.is_empty() {
+            "cancelled".clone()
+        } else {
+            state_def.on_approve.clone()
+        }
+        let _ = try {
+            blood_vibe.store.set_workflow_run_status(run.id.clone(), "running", next, now_ms)?
+        } catch {
+            err => fail .Store("set_workflow_run_status: ${err}"),
+        }
+    } else {
+        let next: str = if state_def.on_reject.is_empty() {
+            "cancelled".clone()
+        } else {
+            state_def.on_reject.clone()
+        }
+        let _ = try {
+            blood_vibe.store.set_workflow_run_status(run.id.clone(), "cancelled", next, now_ms)?
+        } catch {
+            err => fail .Store("set_workflow_run_status: ${err}"),
+        }
+    }
+    reload_run(run.id.clone())?
+}
