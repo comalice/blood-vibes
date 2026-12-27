@@ -1,0 +1,468 @@
+/// Slice 3A: an OpenAI-compatible Chat Completions client plus the coding-tool
+/// specs an agent advertises to a provider.
+///
+/// The same code targets OpenRouter, Ollama, LM Studio, or any custom endpoint
+/// that speaks `POST /chat/completions`: requests and responses are built and
+/// parsed as wire JSON here, so tool calls, `tool_call_id` round-trips and token
+/// usage survive whichever provider answers.
+namespace blood_vibe.llm;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Every LLM-client failure.
+///
+/// - `BadUrl`: the endpoint or a request header could not be formed.
+/// - `Http`: the transport itself failed (DNS, TLS, timeout, ...).
+/// - `ApiError(status, body)`: the provider answered outside 2xx; `status` is
+///   `0` when only the body was available.
+/// - `BadResponse`: the body was not a usable Chat Completions payload.
+@derive(Eq, Show)
+pub enum LlmError {
+    BadUrl(str)
+    Http(str)
+    ApiError(u16, str)
+    BadResponse(str)
+}
+
+// ---------------------------------------------------------------------------
+// Domain
+// ---------------------------------------------------------------------------
+
+/// One assistant-requested function call, `arguments_json` being the raw JSON
+/// text the model supplied for the tool's parameters object.
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments_json: str
+}
+
+/// One conversation turn. `tool_calls` is populated on assistant turns that
+/// request tools; `tool_call_id` is populated on `tool` turns answering them.
+pub struct ChatMsg {
+    pub role: str
+    pub content: str
+    pub tool_call_id: str
+    pub tool_calls: Vec<ToolCall>
+}
+
+/// The wire description of a callable tool: `parameters_schema_json` is one
+/// complete JSON Schema object.
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub parameters_schema_json: str
+}
+
+/// A normalized assistant reply: text content (empty when the model only called
+/// tools), any tool calls, the provider finish reason and token usage.
+pub struct ChatResponse {
+    pub content: str
+    pub tool_calls: Vec<ToolCall>
+    pub finish_reason: str
+    pub prompt_tokens: i64
+    pub completion_tokens: i64
+}
+
+// ---------------------------------------------------------------------------
+// Request wire model
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct WireFunction {
+    name: str
+    arguments: str
+}
+
+@derive(std.Json)
+priv struct WireToolCall {
+    id: str
+    @std.Json(rename: "type")
+    kind: str = "function"
+    function: WireFunction
+}
+
+@derive(std.Json)
+priv struct WireMessage {
+    role: str
+    @std.Json(omit_empty: true)
+    content: str = ""
+    @std.Json(omit_empty: true)
+    tool_calls: Vec<WireToolCall> = []
+    @std.Json(omit_empty: true)
+    tool_call_id: str = ""
+}
+
+@derive(std.Json)
+priv struct WireToolFunction {
+    name: str
+    description: str
+    @std.Json(raw: true)
+    parameters: str
+}
+
+@derive(std.Json)
+priv struct WireTool {
+    @std.Json(rename: "type")
+    kind: str = "function"
+    function: WireToolFunction
+}
+
+@derive(std.Json)
+priv struct WireChatRequest {
+    model: str
+    messages: Vec<WireMessage>
+    @std.Json(omit_empty: true)
+    tools: Vec<WireTool> = []
+}
+
+priv fn to_wire_message(m: ChatMsg) -> WireMessage {
+    let calls: Vec<WireToolCall> = []
+    for tc in m.tool_calls {
+        calls.push(WireToolCall {
+            id: tc.id.clone(),
+            function: WireFunction {
+                name: tc.name.clone(),
+                arguments: tc.arguments_json.clone(),
+            },
+        })
+    }
+    WireMessage {
+        role: m.role.clone(),
+        content: m.content.clone(),
+        tool_calls: calls,
+        tool_call_id: m.tool_call_id.clone(),
+    }
+}
+
+/// Builds a valid OpenAI `/chat/completions` request body for `model`.
+///
+/// `content` and `tool_call_id` are omitted when empty; assistant `tool_calls`
+/// are emitted whenever a turn carries them; the `tools` array is emitted only
+/// when `tools` is non-empty. The result is compact RFC 8259 JSON.
+pub fn build_chat_request_json(model: str, messages: Vec<ChatMsg>, tools: Vec<ToolSpec>) -> str {
+    let wire_messages: Vec<WireMessage> = []
+    for m in messages {
+        wire_messages.push(to_wire_message(m))
+    }
+    let wire_tools: Vec<WireTool> = []
+    for t in tools {
+        wire_tools.push(WireTool {
+            function: WireToolFunction {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                parameters: t.parameters_schema_json.trim().clone(),
+            },
+        })
+    }
+    let request: WireChatRequest = WireChatRequest {
+        model: model.clone(),
+        messages: wire_messages,
+        tools: wire_tools,
+    }
+    std.json.encode<WireChatRequest>(request)
+}
+
+// ---------------------------------------------------------------------------
+// Response wire model
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct ApiToolCallFunction {
+    name: str = ""
+    arguments: str = ""
+}
+
+@derive(std.Json)
+priv struct ApiToolCall {
+    id: str = ""
+    function: ApiToolCallFunction = ApiToolCallFunction {}
+}
+
+@derive(std.Json)
+priv struct ApiMessage {
+    role: str = ""
+    content: Option<str> = Option<str>.None
+    tool_calls: Vec<ApiToolCall> = []
+}
+
+@derive(std.Json)
+priv struct ApiChoice {
+    message: ApiMessage = ApiMessage {}
+    finish_reason: Option<str> = Option<str>.None
+}
+
+@derive(std.Json)
+priv struct ApiUsage {
+    prompt_tokens: i64 = 0
+    completion_tokens: i64 = 0
+}
+
+@derive(std.Json)
+priv struct ApiErrorBody {
+    message: str = ""
+}
+
+@derive(std.Json)
+priv struct ApiErrorEnvelope {
+    error: Option<ApiErrorBody> = Option<ApiErrorBody>.None
+}
+
+@derive(std.Json)
+priv struct ApiResponse {
+    choices: Vec<ApiChoice> = []
+    usage: ApiUsage = ApiUsage {}
+}
+
+/// Parses an OpenAI/OpenRouter Chat Completions JSON body.
+///
+/// Accepts a null or missing `message.content`, reads `message.tool_calls`,
+/// `finish_reason` and `usage.prompt_tokens`/`completion_tokens`, and surfaces a
+/// provider `error.message` as `LlmError.ApiError(0, message)`.
+pub fn parse_chat_response_json(body: str) -> ChatResponse fails { LlmError } {
+    let envelope: ApiErrorEnvelope = try {
+        std.json.decode<ApiErrorEnvelope>(body)?
+    } catch {
+        err => fail LlmError.BadResponse("response is not JSON")
+    }
+    if envelope.error.is_some() {
+        let api_error: ApiErrorBody = envelope.error ?? ApiErrorBody {}
+        fail LlmError.ApiError(0, api_error.message)
+    }
+
+    let parsed: ApiResponse = try {
+        std.json.decode<ApiResponse>(body)?
+    } catch {
+        err => fail LlmError.BadResponse("response is not a Chat Completions payload")
+    }
+    if parsed.choices.len() == 0 {
+        fail LlmError.BadResponse("response has no choices")
+    }
+
+    let prompt_tokens: i64 = parsed.usage.prompt_tokens
+    let completion_tokens: i64 = parsed.usage.completion_tokens
+
+    let content: str = ""
+    let finish_reason: str = ""
+    let tool_calls: Vec<ToolCall> = []
+    for choice in move parsed.choices {
+        let ApiChoice { message, finish_reason: reason } = move choice
+        let ApiMessage { content: maybe_content, tool_calls: calls, role: _ } = move message
+        content = maybe_content ?? ""
+        finish_reason = reason ?? ""
+        for tc in move calls {
+            tool_calls.push(ToolCall {
+                id: tc.id,
+                name: tc.function.name,
+                arguments_json: tc.function.arguments,
+            })
+        }
+        break
+    }
+
+    ChatResponse {
+        content,
+        tool_calls,
+        finish_reason,
+        prompt_tokens,
+        completion_tokens,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint
+// ---------------------------------------------------------------------------
+
+/// Joins `base_url` with `/chat/completions`, tolerating trailing slashes and
+/// an already-complete endpoint (so it is never doubled).
+pub fn chat_completions_url(base_url: str) -> str {
+    let trimmed: str = base_url.trim()
+    if trimmed.is_empty() {
+        return "/chat/completions"
+    }
+    let end: u64 = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let base: str = if end == trimmed.len() { trimmed } else { trimmed[0..end].clone() }
+    if base.ends_with("/chat/completions") {
+        base
+    } else {
+        "${base}/chat/completions"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transport
+// ---------------------------------------------------------------------------
+
+/// Sends one Chat Completions request and parses the reply.
+///
+/// Sends `Content-Type: application/json` (via the JSON body), adds
+/// `Authorization: Bearer <api_key>` when `api_key` is non-empty, and always
+/// announces `X-Title: blood-vibe`.
+pub fn chat_complete(
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: Vec<ChatMsg>,
+    tools: Vec<ToolSpec>,
+) -> ChatResponse needs { http.Client } fails { LlmError } {
+    let url: str = chat_completions_url(base_url)
+    let body: str = build_chat_request_json(model, messages, tools)
+    let bearer: Option<str> = if api_key.is_empty() { .None } else { .Some(api_key.clone()) }
+    let headers: Vec<(str, str)> = [("X-Title", "blood-vibe")]
+    let options: http.RequestOptions = http.RequestOptions { bearer, headers }
+
+    let response: http.ClientResponse = try {
+        http.Client.post(url, http.ClientBody.Json { data: body }, options)?
+    } catch {
+        err => fail LlmError.Http(http.ClientError.describe(err)),
+    }
+
+    if !response.is_ok() {
+        let detail: str = response.text() ?? ""
+        fail LlmError.ApiError(response.status, detail)
+    }
+
+    let response_body: str = try {
+        response.text()?
+    } catch {
+        err => fail LlmError.BadResponse(http.ClientError.describe(err)),
+    }
+    parse_chat_response_json(response_body)?
+}
+
+// ---------------------------------------------------------------------------
+// Coding-tool specs
+// ---------------------------------------------------------------------------
+
+priv fn tool(name: str, description: str, schema_block: str) -> ToolSpec {
+    ToolSpec {
+        name: name.clone(),
+        description: description.clone(),
+        parameters_schema_json: schema_block.trim().clone(),
+    }
+}
+
+/// The coding-tool specifications advertised to the model: filesystem, shell,
+/// memory, jobs, schedules and workflows.
+pub fn default_tool_specs() -> Vec<ToolSpec> {
+    let specs: Vec<ToolSpec> = []
+
+    specs.push(tool(
+        "list_files",
+        "List files under the project root breadth-first, newest first per directory, skipping hidden and vendor directories.",
+        """
+        {"type":"object","properties":{"path":{"type":"string","description":"Directory to list, relative to the project root."},"recursive":{"type":"boolean","description":"Recurse into subdirectories."}},"required":[]}
+        """,
+    ))
+    specs.push(tool(
+        "read_file",
+        "Read a UTF-8 text file, optionally a 1-based inclusive line range, up to 50 KiB.",
+        """
+        {"type":"object","properties":{"path":{"type":"string","description":"File path relative to the project root."},"start_line":{"type":"integer","description":"First line to read (1-based)."},"limit":{"type":"integer","description":"Maximum number of lines to read."},"include_anchors":{"type":"boolean","description":"Prefix lines with stable ANCHOR§CONTENT coordinates."}},"required":["path"]}
+        """,
+    ))
+    specs.push(tool(
+        "edit_file",
+        "Apply non-overlapping anchored edits to a file after validating the exact coordinates.",
+        """
+        {"type":"object","properties":{"path":{"type":"string","description":"File path relative to the project root."},"edits":{"type":"array","items":{"type":"object","properties":{"edit_type":{"type":"string","enum":["replace","insert_after","insert_before"]},"anchor":{"type":"string"},"end_anchor":{"type":"string"},"text":{"type":"string"}},"required":["edit_type","anchor","text"]}}},"required":["path","edits"]}
+        """,
+    ))
+    specs.push(tool(
+        "search_files",
+        "Search files with a regular expression, returning bounded matches with optional context and anchors.",
+        """
+        {"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"Files or directories to search."},"regex":{"type":"string","description":"Rust-syntax regular expression."},"file_pattern":{"type":"string","description":"Glob filter such as *.ts."},"context_lines":{"type":"integer","description":"Context lines around each match."},"include_anchors":{"type":"boolean","description":"Emit stable line anchors."}},"required":["regex"]}
+        """,
+    ))
+    specs.push(tool(
+        "run_shell",
+        "Run a command through the project's default shell and capture its output.",
+        """
+        {"type":"object","properties":{"command":{"type":"string","description":"Command line to run."},"cwd":{"type":"string","description":"Working directory relative to the project root."},"timeout":{"type":"integer","description":"Timeout in seconds."}},"required":["command"]}
+        """,
+    ))
+    specs.push(tool(
+        "memory_search",
+        "Search archived session messages with lexical scoring, scoped to the project or all projects.",
+        """
+        {"type":"object","properties":{"query":{"type":"string","description":"Search text."},"scope":{"type":"string","enum":["project","all"],"description":"Project-only or all projects."},"session":{"type":"string","description":"Restrict to one session."},"limit":{"type":"integer","description":"Maximum results."}},"required":["query"]}
+        """,
+    ))
+    specs.push(tool(
+        "memory_expand",
+        "Expand one memory-search result into bounded historical evidence, with paging.",
+        """
+        {"type":"object","properties":{"id":{"type":"string","description":"Opaque result ID."},"offset":{"type":"integer","description":"Character offset into the message."},"max_chars":{"type":"integer","description":"Maximum characters to return."},"include_replies":{"type":"boolean","description":"Include following replies."}},"required":["id"]}
+        """,
+    ))
+    specs.push(tool(
+        "job_launch",
+        "Launch a background job as a systemd user service with an idempotency key.",
+        """
+        {"type":"object","properties":{"id":{"type":"string","description":"UUID v4 idempotency key."},"group":{"type":"string","description":"Project/group label."},"argv":{"type":"array","items":{"type":"string"},"description":"Executable and arguments."},"cwd":{"type":"string","description":"Absolute working directory."},"wake_prompt":{"type":"string","description":"Prompt delivered on terminal state."}},"required":["id","group","argv"]}
+        """,
+    ))
+    specs.push(tool(
+        "job_status",
+        "Inspect one owned job's state, exit status and delivery state.",
+        """
+        {"type":"object","properties":{"id":{"type":"string","description":"Job UUID."}},"required":["id"]}
+        """,
+    ))
+    specs.push(tool(
+        "job_list",
+        "List owned jobs, optionally filtered by group.",
+        """
+        {"type":"object","properties":{"group":{"type":"string","description":"Project/group label."},"all_sessions":{"type":"boolean","description":"Include jobs from other sessions."}},"required":[]}
+        """,
+    ))
+    specs.push(tool(
+        "job_stop",
+        "Stop one owned job's cgroup while retaining its history.",
+        """
+        {"type":"object","properties":{"id":{"type":"string","description":"Job UUID."}},"required":["id"]}
+        """,
+    ))
+    specs.push(tool(
+        "schedule_notification",
+        "Schedule a desktop notification once, multi-up, or recurring.",
+        """
+        {"type":"object","properties":{"message":{"type":"string","description":"Notification body."},"title":{"type":"string","description":"Notification title."},"when":{"type":"string","description":"ISO 8601 time or relative delay such as 30m."},"recurring":{"type":"string","description":"daily, weekly, hourly, monthly, HH:MM or an OnCalendar spec."}},"required":["message"]}
+        """,
+    ))
+    specs.push(tool(
+        "schedule_wake",
+        "Schedule a headless resume of a session with a wake prompt.",
+        """
+        {"type":"object","properties":{"prompt":{"type":"string","description":"Wake instruction."},"session":{"type":"string","description":"Session id to wake."},"when":{"type":"string","description":"ISO 8601 time or relative delay."},"model":{"type":"string","description":"Model override for the wake run."}},"required":["prompt"]}
+        """,
+    ))
+    specs.push(tool(
+        "workflow_launch",
+        "Launch a chart-driven workflow pinned to its source hash.",
+        """
+        {"type":"object","properties":{"chart":{"type":"string","description":"Chart name or absolute .chart.ts path."},"group":{"type":"string","description":"Project/group label."},"cwd":{"type":"string","description":"Absolute working directory."},"input":{"type":"object","description":"Chart-specific JSON input."}},"required":["chart","group"]}
+        """,
+    ))
+    specs.push(tool(
+        "workflow_status",
+        "Inspect a workflow's state, chart pin, context and child jobs.",
+        """
+        {"type":"object","properties":{"id":{"type":"string","description":"Workflow UUID."}},"required":["id"]}
+        """,
+    ))
+    specs.push(tool(
+        "workflow_list",
+        "List workflows, optionally filtered by group or chart kind.",
+        """
+        {"type":"object","properties":{"group":{"type":"string","description":"Project/group label."},"kind":{"type":"string","description":"Chart id (workflow kind)."}},"required":[]}
+        """,
+    ))
+
+    specs
+}
