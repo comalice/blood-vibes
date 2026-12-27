@@ -491,6 +491,59 @@ pub fn render_rail_memory(project_id: str, query: str, all_projects: bool) -> st
 // Center stage: session and welcome
 // ---------------------------------------------------------------------------
 
+priv fn render_model_picker(
+    providers: Vec<blood_vibe.store.Provider>,
+    models: Vec<blood_vibe.store.ModelEntry>,
+    selected_provider_id: str,
+    selected_model_id: str,
+    autosubmit: bool,
+) -> str {
+    let current_ref: str = if !selected_provider_id.is_empty() && !selected_model_id.is_empty() {
+        "${selected_provider_id}::${selected_model_id}"
+    } else {
+        ""
+    }
+    let current_label: str = if models.is_empty() {
+        "No models registered"
+    } else {
+        "Select a model..."
+    }
+    let options_html: str = ""
+    for m in models {
+        let model_ref: str = "${m.provider_id}::${m.model_id}"
+        let safe_ref: str = blood_vibe.escape_html(model_ref)
+        let provider_name: str = provider_display_name(providers, m.provider_id)
+        let label: str = if m.label.is_empty() { "${provider_name} / ${m.model_id}" } else { m.label.clone() }
+        let safe_label: str = blood_vibe.escape_html(label)
+        let is_selected: bool = m.provider_id == selected_provider_id && m.model_id == selected_model_id
+        if is_selected {
+            current_label = label.clone()
+        }
+        let cls: str = if is_selected { "model-picker-option is-selected" } else { "model-picker-option" }
+        options_html.push("<button type=\"button\" class=\"${cls}\" data-value=\"${safe_ref}\" data-search=\"${safe_label}\" onclick=\"bvPickModel(this)\">${safe_label}</button>")
+    }
+    let safe_cur_ref: str = blood_vibe.escape_html(current_ref)
+    let safe_cur_label: str = blood_vibe.escape_html(current_label)
+    let auto_attr: str = if autosubmit { "true" } else { "false" }
+    let empty_style: str = if models.is_empty() { "" } else { " style=\"display:none\"" }
+    let out: str = ""
+    out.push("<div class=\"model-picker\" data-autosubmit=\"${auto_attr}\">")
+    out.push("<input type=\"hidden\" name=\"model_ref\" value=\"${safe_cur_ref}\">")
+    out.push("<button type=\"button\" class=\"model-picker-trigger input\" aria-label=\"Model\" onclick=\"bvTogglePicker(this)\">")
+    out.push("<span class=\"model-picker-label\">${safe_cur_label}</span>")
+    out.push("<span class=\"model-picker-caret\" aria-hidden=\"true\">▾</span>")
+    out.push("</button>")
+    out.push("<div class=\"model-picker-menu\">")
+    out.push("<input type=\"search\" class=\"model-picker-search input\" placeholder=\"Search models...\" oninput=\"bvFilterPicker(this)\" autocomplete=\"off\">")
+    out.push("<div class=\"model-picker-list\">")
+    out.push(options_html)
+    out.push("<div class=\"model-picker-empty\"${empty_style}>No matching models</div>")
+    out.push("</div>")
+    out.push("</div>")
+    out.push("</div>")
+    out
+}
+
 pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql.Error } {
     let found: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id)?
     let session: blood_vibe.store.Session = match found {
@@ -523,21 +576,7 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     out.push("</div>")
     out.push("<div class=\"top-bar-actions\">")
     out.push("<form class=\"topbar-model-form\" hx-post=\"/sessions/${safe_id}/model\" hx-target=\"#center-stage\">")
-    out.push("<select class=\"select\" name=\"model_ref\" aria-label=\"Model\" onchange=\"htmx.trigger(this.form,'submit')\">")
-    for m in models {
-        let model_ref: str = "${m.provider_id}::${m.model_id}"
-        let safe_ref: str = blood_vibe.escape_html(model_ref)
-        let provider_name: str = provider_display_name(providers, m.provider_id)
-        let label: str = if m.label.is_empty() { "${provider_name} / ${m.model_id}" } else { m.label.clone() }
-        let safe_label: str = blood_vibe.escape_html(label)
-        let selected: str = if m.provider_id == session.provider_id && m.model_id == session.model {
-            "selected".clone()
-        } else {
-            "".clone()
-        }
-        out.push("<option value=\"${safe_ref}\" ${selected}>${safe_label}</option>")
-    }
-    out.push("</select>")
+    out.push(render_model_picker(providers, models, session.provider_id, session.model, true))
     out.push("</form>")
     out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/sessions/${safe_id}/autotitle\" hx-target=\"#center-stage\">Auto-title</button>")
     out.push("<label class=\"toggle\"><input type=\"checkbox\" name=\"auto_approve_edits\" ${checked_attr(session.auto_approve_edits)} hx-post=\"/sessions/${safe_id}/toggles\" hx-target=\"#center-stage\"> Auto-approve edits</label>")
@@ -903,21 +942,16 @@ pub fn render_settings_models_modal() -> str needs { sql.Db } fails { sql.Error 
         let safe_label: str = blood_vibe.escape_html(model_role_label(role))
         out.push("<form hx-post=\"/settings/roles\" hx-target=\"#modal-root\">")
         out.push("<input type=\"hidden\" name=\"role\" value=\"${safe_role}\">")
-        out.push("<div class=\"field\"><label class=\"field-label\">${safe_label}</label>")
-        out.push("<select class=\"select\" name=\"model_ref\">")
-        for m in models {
-            let model_ref: str = "${m.provider_id}::${m.model_id}"
-            let safe_ref: str = blood_vibe.escape_html(model_ref)
-            let provider_name: str = provider_display_name(providers, m.provider_id)
-            let option_label: str = blood_vibe.escape_html("${provider_name} / ${m.model_id}")
-            let selected: str = if model_role_matches(roles, role, m.provider_id, m.model_id) {
-                "selected".clone()
-            } else {
-                "".clone()
+        let sel_prov: str = ""
+        let sel_mod: str = ""
+        for r in roles {
+            if r.role == role {
+                sel_prov = r.provider_id.clone()
+                sel_mod = r.model_id.clone()
             }
-            out.push("<option value=\"${safe_ref}\" ${selected}>${option_label}</option>")
         }
-        out.push("</select>")
+        out.push("<div class=\"field\"><label class=\"field-label\">${safe_label}</label>")
+        out.push(render_model_picker(providers, models, sel_prov, sel_mod, false))
         out.push("<button type=\"submit\" class=\"button button-small button-primary\">Save</button>")
         out.push("</div>")
         out.push("</form>")
