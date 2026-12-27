@@ -516,6 +516,13 @@ pub fn update_session_model(id: str, provider_id: str, model: str, updated_at: i
     )?
 }
 
+pub fn update_session_project(id: str, project_id: str, updated_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE sessions SET project_id = ?, updated_at = ? WHERE id = ?",
+        [sql.text(project_id), sql.int(updated_at), sql.text(id)],
+    )?
+}
+
 pub fn delete_session(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.exec("DELETE FROM sessions WHERE id = ?", [sql.text(id)])?
 }

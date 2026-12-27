@@ -59,6 +59,8 @@ priv const PROJECT_SAVE_SETTINGS: u32 = 50u32
 priv const PROJECT_ARCHIVE: u32 = 51u32
 priv const PROJECT_UNARCHIVE: u32 = 52u32
 priv const PROJECT_DELETE: u32 = 53u32
+priv const MOVE_PROJECT_MODAL: u32 = 54u32
+priv const MOVE_PROJECT: u32 = 55u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
@@ -293,6 +295,7 @@ priv fn chat(
         return http.Response.status(404u16)
     }
 
+    let ts: i64 = now_ms
     record_message(
         new_id("message-user", now_ns),
         session.id.clone(),
@@ -300,9 +303,9 @@ priv fn chat(
         prompt,
         "",
         "",
-        now_ms,
+        ts,
     )?
-    let _ = blood_vibe.store.touch_session(session.id.clone(), now_ms)?
+    let _ = blood_vibe.store.touch_session(session.id.clone(), ts)?
 
     let selection: Option<ModelSelection> = resolve_chat_model(session.clone())?
     let .Some(selection) = selection else {
@@ -313,89 +316,104 @@ priv fn chat(
             "No LLM model is configured. Add a provider and register a model in Settings → Models, then send your message again.",
             "",
             "",
-            now_ms + 1,
+            ts + 1,
         )?
         return session_response(session.id.clone())?
     }
     let provider: blood_vibe.store.Provider = selection.provider.clone()
     let model: str = selection.model.clone()
-    let messages: Vec<blood_vibe.llm.ChatMsg> = blood_vibe.agent.build_session_messages(
-        session.id.clone(),
-        "You are blood-vibe, a careful coding agent. Use the available tools when they help answer the user.",
-    )?
-    let response: blood_vibe.llm.ChatResponse = try {
-        blood_vibe.llm.chat_complete(
-            provider.base_url.clone(),
-            provider.api_key.clone(),
-            model.clone(),
-            messages,
-            blood_vibe.llm.default_tool_specs(),
-        )?
-    } catch {
-        err => {
-            record_message(
-                new_id("message-assistant", now_ns + 1),
-                session.id.clone(),
-                "assistant",
-                "LLM request failed (${provider.name} / ${model}): ${err}",
-                "",
-                "",
-                now_ms + 1,
-            )?
-            return session_response(session.id.clone())?
-        }
-    }
-
-    record_message(
-        new_id("message-assistant", now_ns + 1),
-        session.id.clone(),
-        "assistant",
-        response.content.clone(),
-        encode_tool_calls(response.tool_calls.clone()),
-        "",
-        now_ms + 1,
-    )?
-
     let project: Option<blood_vibe.store.Project> = if session.project_id.is_empty() {
         .None
     } else {
         blood_vibe.store.get_project(session.project_id.clone())?
     }
-    for call in response.tool_calls.clone() {
-        let outcome: blood_vibe.agent.ToolOutcome = blood_vibe.agent.dispatch_tool(
-            project.clone(),
-            session.clone(),
-            call.clone(),
-            now_ms,
-            new_id("approval-${call.id}", now_ns),
-        )
-        match outcome {
-            .Completed(content) => {
+    let paused: bool = false
+    for round in 0..4u64 {
+        let messages: Vec<blood_vibe.llm.ChatMsg> = blood_vibe.agent.build_session_messages(
+            session.id.clone(),
+            "You are blood-vibe, a careful coding agent. Use the available tools when they help answer the user.",
+        )?
+        let response: blood_vibe.llm.ChatResponse = try {
+            blood_vibe.llm.chat_complete(
+                provider.base_url.clone(),
+                provider.api_key.clone(),
+                model.clone(),
+                messages,
+                blood_vibe.llm.default_tool_specs(),
+            )?
+        } catch {
+            err => {
                 record_message(
-                    new_id("message-tool-${call.id}", now_ns),
+                    new_id("message-assistant-error-${round}", now_ns + round.to_i64()),
                     session.id.clone(),
-                    "tool",
-                    content,
+                    "assistant",
+                    "LLM request failed (${provider.name} / ${model}): ${err}",
                     "",
-                    call.id.clone(),
-                    now_ms,
-                )?
-            }
-            .Failed(content) => {
-                record_message(
-                    new_id("message-tool-${call.id}", now_ns),
-                    session.id.clone(),
-                    "tool",
-                    "Tool failed: ${content}",
                     "",
-                    call.id.clone(),
-                    now_ms,
+                    ts + 1,
                 )?
+                return session_response(session.id.clone())?
             }
-            .AwaitingApproval(_) => (),
+        }
+
+        ts += 1
+        record_message(
+            new_id("message-assistant-${round}", now_ns + round.to_i64()),
+            session.id.clone(),
+            "assistant",
+            response.content.clone(),
+            encode_tool_calls(response.tool_calls.clone()),
+            "",
+            ts,
+        )?
+        if response.tool_calls.is_empty() {
+            break
+        }
+
+        paused = false
+        for call in response.tool_calls.clone() {
+            let outcome: blood_vibe.agent.ToolOutcome = blood_vibe.agent.dispatch_tool(
+                project.clone(),
+                session.clone(),
+                call.clone(),
+                ts,
+                new_id("approval-${call.id}", now_ns + ts),
+            )
+            match outcome {
+                .Completed(content) => {
+                    ts += 1
+                    record_message(
+                        new_id("message-tool-${round}-${call.id}", now_ns + ts),
+                        session.id.clone(),
+                        "tool",
+                        content,
+                        "",
+                        call.id.clone(),
+                        ts,
+                    )?
+                }
+                .Failed(content) => {
+                    ts += 1
+                    record_message(
+                        new_id("message-tool-${round}-${call.id}", now_ns + ts),
+                        session.id.clone(),
+                        "tool",
+                        "Tool failed: ${content}",
+                        "",
+                        call.id.clone(),
+                        ts,
+                    )?
+                }
+                .AwaitingApproval(_) => {
+                    paused = true
+                }
+            }
+        }
+        if paused {
+            break
         }
     }
-    let _ = blood_vibe.store.touch_session(session.id.clone(), now_ms)?
+    let _ = blood_vibe.store.touch_session(session.id.clone(), ts)?
     session_response(session.id.clone())?
 }
 
@@ -806,6 +824,38 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             ok_html(blood_vibe.ui.render_rail_chats("")?)
         }
         SESSION_SETTINGS => ok_html(blood_vibe.ui.render_session_settings_modal(req.param(0u64) ?? "")?),
+        MOVE_PROJECT_MODAL => ok_html(blood_vibe.ui.render_move_project_modal(req.param(0u64) ?? "")?),
+        MOVE_PROJECT => {
+            let session_id: str = req.param(0u64) ?? ""
+            let form: Map<str, str> = request_form(req)?
+            let new_project_name: str = form_value(form, "new_project_name")
+            let target_project_id: str = if !new_project_name.is_empty() {
+                let shell_value: str = form_value(form, "new_project_shell")
+                let project_shell: str = if shell_value.is_empty() {
+                    if std.os.target() is .Windows { "cmd.exe".clone() } else { "sh".clone() }
+                } else {
+                    shell_value
+                }
+                let created_id: str = new_id("project", now_ns)
+                let new_project: blood_vibe.store.Project = blood_vibe.store.Project {
+                    id: created_id.clone(),
+                    name: new_project_name,
+                    root_path: form_value(form, "new_project_root"),
+                    default_shell: project_shell,
+                    default_provider_id: "",
+                    default_model: "",
+                    created_at: now_ms,
+                    last_opened_at: 0i64,
+                    archived: 0i64,
+                }
+                let _ = blood_vibe.store.create_project(new_project)?
+                created_id
+            } else {
+                form_value(form, "project_id")
+            }
+            let _ = blood_vibe.store.update_session_project(session_id.clone(), target_project_id, now_ms)?
+            session_response(session_id)?
+        }
         SESSION_RENAME => {
             let session_id: str = req.param(0u64) ?? ""
             let form: Map<str, str> = request_form(req)?
@@ -953,6 +1003,8 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
         b.add(http.Method.Post, "/sessions/new", NEW_SESSION)?
         b.add(http.Method.Get, "/sessions/{id}", GET_SESSION)?
         b.add(http.Method.Get, "/sessions/{id}/settings", SESSION_SETTINGS)?
+        b.add(http.Method.Get, "/sessions/{id}/move-project", MOVE_PROJECT_MODAL)?
+        b.add(http.Method.Post, "/sessions/{id}/move-project", MOVE_PROJECT)?
         b.add(http.Method.Post, "/sessions/{id}/archive", SESSION_ARCHIVE)?
         b.add(http.Method.Post, "/sessions/{id}/unarchive", SESSION_UNARCHIVE)?
         b.add(http.Method.Post, "/sessions/{id}/delete", SESSION_DELETE)?

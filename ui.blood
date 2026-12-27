@@ -212,7 +212,7 @@ pub fn render_rail_projects() -> str needs { sql.Db } fails { sql.Error } {
             out.push("<span class=\"card-actions\">")
             out.push("<button type=\"button\" class=\"button button-small\" hx-get=\"/rail/chats?project_id=${safe_id}\" hx-target=\"#rail-content\" hx-swap=\"innerHTML\">Chats</button>")
             out.push("<button type=\"button\" class=\"button button-small\" hx-get=\"/rail/files?project_id=${safe_id}\" hx-target=\"#rail-content\" hx-swap=\"innerHTML\">Files</button>")
-            out.push("<button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/sessions/new\" hx-vals=\"{\"project_id\":\"${safe_id}\"}\" hx-target=\"#center-stage\">+ New Chat</button>")
+            out.push("<button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/sessions/new\" hx-vals='{\"project_id\":\"${safe_id}\"}' hx-target=\"#center-stage\">+ New Chat</button>")
             out.push("</span>")
             out.push("</li>")
         }
@@ -316,7 +316,7 @@ pub fn render_project_stage(project_id: str) -> str needs { sql.Db, std.sys.Fs }
     let project: blood_vibe.store.Project = match found {
         .Some(p) => p.clone(),
         .None => {
-            let out: str = "<section id=\"center-stage\" class=\"center-stage\"><p class=\"empty-state\">Project not found.</p></section>"
+            let out: str = "<p class=\"empty-state\">Project not found.</p>"
             return out
         }
     }
@@ -348,7 +348,6 @@ pub fn render_project_stage(project_id: str) -> str needs { sql.Db, std.sys.Fs }
     }
 
     let out: str = ""
-    out.push("<section id=\"center-stage\" class=\"center-stage project-dashboard\">")
     out.push("<header class=\"top-bar\">")
     out.push("<div class=\"session-context\"><span class=\"badge project-pill\">${safe_name}</span><span class=\"topbar-title\">Project Dashboard</span></div>")
     out.push("<div class=\"top-bar-actions\"><button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/projects/${safe_id}/settings\" hx-target=\"#modal-root\">⚙ Project Settings</button></div>")
@@ -378,7 +377,6 @@ pub fn render_project_stage(project_id: str) -> str needs { sql.Db, std.sys.Fs }
         out.push("</ul>")
     }
     out.push("</div></div>")
-    out.push("</section>")
     out
 }
 
@@ -491,10 +489,10 @@ pub fn render_rail_runs(project_id: str) -> str needs { sql.Db, std.sys.Fs } fai
             let safe_wf_name: str = blood_vibe.escape_html(wf.name)
             out.push("<li class=\"rail-list-item\">")
             out.push("<span class=\"rail-label\">${safe_wf_name}</span> ")
-            out.push("<form style=\"display:inline\" hx-post=\"/workflows/launch\" hx-target=\"#center-stage\">")
+            out.push("<form style=\"display:inline\" hx-post=\"/workflows/launch\" hx-target=\"#drawer-content\">")
             out.push("<input type=\"hidden\" name=\"project_id\" value=\"${safe_pid}\">")
             out.push("<input type=\"hidden\" name=\"workflow_id\" value=\"${safe_wf_id}\">")
-            out.push("<button type=\"submit\" class=\"button button-small button-primary\">▶ Run</button>")
+            out.push("<button type=\"submit\" class=\"button button-small button-primary\" onclick=\"${DRAWER_OPEN}\">▶ Run</button>")
             out.push("</form>")
             out.push("</li>")
         }
@@ -571,7 +569,7 @@ pub fn render_rail_memory(project_id: str, query: str, all_projects: bool) -> st
     out.push("<div class=\"rail-section-title\">Memory</div>")
     out.push("<form class=\"rail-search\" hx-get=\"/rail/memory\" hx-target=\"#rail-content\" hx-swap=\"innerHTML\">")
     out.push("<input type=\"hidden\" name=\"project_id\" value=\"${safe_pid}\">")
-    out.push("<input class=\"input\" type=\"search\" name=\"query\" value=\"${safe_query}\" placeholder=\"Search memory...\">")
+    out.push("<input class=\"input\" type=\"search\" name=\"q\" value=\"${safe_query}\" placeholder=\"Search memory...\">")
     out.push("<label class=\"toggle\"><input type=\"checkbox\" name=\"all_projects\" value=\"1\" ${all_checked}> All Projects</label>")
     out.push("<button type=\"submit\" class=\"button button-secondary\">Search</button>")
     out.push("</form>")
@@ -664,12 +662,40 @@ priv fn render_model_picker(
     out
 }
 
+@derive(std.Json)
+priv struct StoredToolCallView {
+    id: str = ""
+    name: str = ""
+    arguments_json: str = ""
+}
+
+/// Renders the comma-joined tool names from a stored assistant turn, falling
+/// back to an ellipsis when the payload cannot be decoded.
+priv fn tool_call_names(tool_calls_json: str) -> str {
+    let parsed: Vec<StoredToolCallView> = try {
+        std.json.decode<Vec<StoredToolCallView>>(tool_calls_json)?
+    } catch {
+        _ => [],
+    }
+    let names: Vec<str> = []
+    for call in parsed {
+        if !call.name.is_empty() {
+            names.push(call.name.clone())
+        }
+    }
+    if names.is_empty() {
+        "…".clone()
+    } else {
+        std.text.join(names, ", ")
+    }
+}
+
 pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql.Error } {
     let found: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id)?
     let session: blood_vibe.store.Session = match found {
         .Some(s) => s.clone(),
         .None => {
-            let out: str = "<section id=\"center-stage\" class=\"center-stage\"><p class=\"empty-state\">Session not found.</p></section>"
+            let out: str = "<p class=\"empty-state\">Session not found.</p>"
             return out
         }
     }
@@ -680,6 +706,7 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
         .None => "General".clone(),
     }
     let safe_id: str = blood_vibe.escape_html(session.id)
+    let safe_project_id: str = blood_vibe.escape_html(session.project_id)
     let safe_title: str = blood_vibe.escape_html(session.title)
     let model: str = if session.model.is_empty() { "default".clone() } else { session.model.clone() }
     let safe_model: str = blood_vibe.escape_html(model)
@@ -688,15 +715,22 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     let active_runs: Vec<blood_vibe.store.WorkflowRun> = blood_vibe.store.list_workflow_runs_by_session(session.id)?
 
     let out: str = ""
-    out.push("<section id=\"center-stage\" class=\"center-stage\">")
     out.push("<header class=\"top-bar\">")
     out.push("<div class=\"session-context\">")
-    out.push("<span class=\"badge project-pill\">${project_name}</span>")
+    out.push("<span class=\"breadcrumb\">")
+    if !session.project_id.is_empty() {
+        out.push("<button type=\"button\" class=\"badge project-pill\" hx-get=\"/projects/${safe_project_id}\" hx-target=\"#center-stage\">${project_name}</button>")
+    } else {
+        out.push("<span class=\"badge project-pill\">No Project</span>")
+    }
+    out.push("<span class=\"breadcrumb-sep\">/</span>")
     out.push("<span class=\"topbar-title\">${safe_title}</span>")
+    out.push("</span>")
     out.push("</div>")
     out.push("<div class=\"top-bar-actions\">")
     out.push("<span class=\"badge model-badge\">${safe_model}</span>")
     out.push("<button type=\"button\" class=\"icon-button\" title=\"Session Settings\" aria-label=\"Session Settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\">⚙</button>")
+    out.push("<button type=\"button\" class=\"icon-button\" title=\"Move to project\" aria-label=\"Session actions\" hx-get=\"/sessions/${safe_id}/move-project\" hx-target=\"#modal-root\">⋯</button>")
     out.push("<button type=\"button\" class=\"button button-small button-ghost\" hx-get=\"/workflows\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">Workflows</button>")
     out.push("</div>")
     out.push("</header>")
@@ -713,6 +747,8 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
                 out.push("<div class=\"message message-tool\"><span class=\"tool-pill is-complete\"><span class=\"tool-pill-name\">${safe_role}</span><span class=\"tool-pill-meta\">${safe_content}</span></span></div>")
             } else if msg.role == "user" {
                 out.push("<div class=\"message message-user\"><div class=\"message-meta\">User</div><div class=\"message-content\">${safe_content}</div></div>")
+            } else if msg.content.trim().is_empty() && !msg.tool_calls_json.is_empty() {
+                out.push("<div class=\"message message-assistant\"><span class=\"tool-pill\"><span class=\"tool-pill-name\">Calling tools:</span><span class=\"tool-pill-meta\">${tool_call_names(msg.tool_calls_json)}</span></span></div>")
             } else {
                 out.push("<div class=\"message message-assistant\"><div class=\"message-meta\">${safe_role}</div><div class=\"message-content\">${safe_content}</div></div>")
             }
@@ -759,22 +795,22 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     out.push("</div>")
     out.push("</section>")
 
-    out.push("<form class=\"composer\" hx-post=\"/sessions/${safe_id}/chat\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">")
+    out.push("<form class=\"composer\" hx-post=\"/sessions/${safe_id}/chat\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\" hx-disabled-elt=\"find button[type='submit'], find textarea\">")
     out.push("<div class=\"composer-inner\">")
     out.push("<div class=\"composer-box\">")
     out.push("<textarea class=\"composer-input\" name=\"prompt\" aria-label=\"Message\" placeholder=\"Ask, attach @file, or run /workflow &lt;name&gt;\" onkeydown=\"if(event.key==='Enter'&amp;&amp;!event.shiftKey&amp;&amp;!event.isComposing){event.preventDefault();if(this.value.trim()){htmx.trigger(this.form,'submit');}}\"></textarea>")
     out.push("<div class=\"composer-toolbar\">")
     out.push("<span class=\"composer-hint\">Enter to send · Shift+Enter newline · @file · /workflow</span>")
     out.push("<div class=\"composer-actions\">")
-    out.push("<button type=\"button\" class=\"button button-ghost\" hx-get=\"/files/attach?project_id=${safe_id}\" hx-target=\"#modal-root\">@ Attach</button>")
-    out.push("<button type=\"button\" class=\"button button-danger\" hx-post=\"/sessions/${safe_id}/stop\">Stop</button>")
+    out.push("<button type=\"button\" class=\"button button-ghost\" hx-get=\"/files/attach?project_id=${safe_project_id}\" hx-target=\"#modal-root\">@ Attach</button>")
+    out.push("<button type=\"button\" class=\"button button-danger\" hx-post=\"/sessions/${safe_id}/stop\" hx-target=\"#center-stage\">Stop</button>")
+    out.push("<span class=\"htmx-indicator\">Thinking…</span>")
     out.push("<button type=\"submit\" class=\"button button-primary\">Send</button>")
     out.push("</div>")
     out.push("</div>")
     out.push("</div>")
     out.push("</div>")
     out.push("</form>")
-    out.push("</section>")
     out
 }
 
@@ -876,20 +912,64 @@ pub fn render_project_settings_modal(project_id: str) -> str needs { sql.Db } fa
     out
 }
 
+/// Modal that reparents a chat, either into an existing project or into a
+/// project created on the spot. Both forms close the modal only after the
+/// move request succeeds.
+pub fn render_move_project_modal(session_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let found: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id)?
+    let session: blood_vibe.store.Session = match found {
+        .Some(s) => s.clone(),
+        .None => {
+            let out: str = "<div class=\"modal-overlay\"><div class=\"modal-card\"><div class=\"modal-body\"><p class=\"empty-state\">Session not found.</p></div></div></div>"
+            return out
+        }
+    }
+    let projects: Vec<blood_vibe.store.Project> = blood_vibe.store.list_archived_projects(0i64)?
+    let safe_id: str = blood_vibe.escape_html(session.id)
+    let close_modal: str = "document.getElementById('modal-root').innerHTML=''"
+    let out: str = ""
+    out.push("<div class=\"modal-overlay\">")
+    out.push("<div class=\"modal-card\">")
+    out.push("<div class=\"modal-header\"><h2 class=\"modal-title\">Move to Project</h2><button type=\"button\" class=\"icon-button\" aria-label=\"Close move project\" onclick=\"${close_modal}\">×</button></div>")
+    out.push("<div class=\"modal-body\">")
+    out.push("<div class=\"rail-section-title\">Move to existing project</div>")
+    out.push("<form hx-post=\"/sessions/${safe_id}/move-project\" hx-target=\"#center-stage\" hx-on::after-request=\"${close_modal}\">")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-project-select\">Project</label><select class=\"select\" id=\"move-project-select\" name=\"project_id\">")
+    out.push("<option value=\"\">No project (General)</option>")
+    for project in projects {
+        let safe_pid: str = blood_vibe.escape_html(project.id)
+        let safe_pname: str = blood_vibe.escape_html(project.name)
+        let selected: str = if project.id == session.project_id { " selected" } else { "" }
+        out.push("<option value=\"${safe_pid}\"${selected}>${safe_pname}</option>")
+    }
+    out.push("</select></div>")
+    out.push("<button type=\"submit\" class=\"button button-primary\">Move</button>")
+    out.push("</form>")
+    out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Create new project &amp; move here</div>")
+    out.push("<form hx-post=\"/sessions/${safe_id}/move-project\" hx-target=\"#center-stage\" hx-on::after-request=\"${close_modal}\">")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-new-name\">Name</label><input class=\"input\" id=\"move-new-name\" name=\"new_project_name\" placeholder=\"My Project\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-new-root\">Root Path</label><input class=\"input\" id=\"move-new-root\" name=\"new_project_root\" placeholder=\"/home/user/code/my-project\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-new-shell\">Default Shell</label><input class=\"input\" id=\"move-new-shell\" name=\"new_project_shell\" value=\"cmd.exe\"></div>")
+    out.push("<button type=\"submit\" class=\"button button-primary\">Create &amp; Move</button>")
+    out.push("</form>")
+    out.push("</div>")
+    out.push("</div>")
+    out.push("</div>")
+    out
+}
+
 pub fn render_welcome_stage() -> str {
     """
-    <section id="center-stage" class="center-stage">
-        <div class="chat-stream">
-            <div class="chat-stream-inner">
-                <h1 class="topbar-title">Welcome to blood-vibe</h1>
-                <p class="muted">Pick a chat from the left rail, or create a project to start a cwd-jailed coding session.</p>
-                <div class="card-actions">
-                    <button type="button" class="button button-primary" hx-post="/sessions/new" hx-target="#center-stage">+ New Chat</button>
-                    <button type="button" class="button button-secondary" hx-get="/modals/add-project" hx-target="#modal-root">+ Add Project</button>
-                </div>
+    <div class="chat-stream">
+        <div class="chat-stream-inner">
+            <h1 class="topbar-title">Welcome to blood-vibe</h1>
+            <p class="muted">Pick a chat from the left rail, or create a project to start a cwd-jailed coding session.</p>
+            <div class="card-actions">
+                <button type="button" class="button button-primary" hx-post="/sessions/new" hx-target="#center-stage">+ New Chat</button>
+                <button type="button" class="button button-secondary" hx-get="/modals/add-project" hx-target="#modal-root">+ Add Project</button>
             </div>
         </div>
-    </section>
+    </div>
     """
 }
 
@@ -1262,7 +1342,7 @@ pub fn render_add_project_modal() -> str {
     <div class="modal-overlay">
         <div class="modal-card">
             <div class="modal-header"><h2 class="modal-title">Add Project</h2><button type="button" class="icon-button" onclick="document.getElementById('modal-root').innerHTML=''">×</button></div>
-            <form hx-post="/projects" hx-target="#modal-root">
+            <form hx-post="/projects" hx-target="#rail-content" hx-on::after-request="document.getElementById('modal-root').innerHTML=''">
                 <div class="modal-body">
                     <div class="field"><label class="field-label" for="project-name">Name</label><input class="input" id="project-name" name="name" placeholder="My Project"></div>
                     <div class="field"><label class="field-label" for="project-root">Root Path</label><input class="input" id="project-root" name="root_path" placeholder="/home/user/code/my-project"></div>

@@ -311,3 +311,153 @@ test "Settings models tab registers models, assigns roles, and switches session 
         assert sess_opt is .Some(s) && s.provider_id == "prov-1" && s.model == "deepseek/deepseek-v4.1-flash"
     }
 }
+
+test "GET sessions move-project returns the reparent modal" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "project-1", "Alpha chat"))?
+        let response: http.Response = http.call(.Get, "/sessions/session-1/move-project")
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("Move to Project")
+        assert body.contains("hx-post=\"/sessions/session-1/move-project\"")
+    }
+}
+
+test "POST sessions move-project reparents a chat into an existing project" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_project(seed_project("project-2", "Beta"))?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "project-1", "Alpha chat"))?
+
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/move-project",
+            "Content-Type: application/x-www-form-urlencoded",
+            "project_id=project-2",
+        )
+        assert response.status == 200u16
+        let session: Option<blood_vibe.store.Session> = blood_vibe.store.get_session("session-1")?
+        assert session is .Some(s) && s.project_id == "project-2"
+    }
+}
+
+test "POST sessions move-project creates a project for the chat" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "", "General chat"))?
+
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/move-project",
+            "Content-Type: application/x-www-form-urlencoded",
+            "new_project_name=Gamma&new_project_root=%2Fwork%2Fgamma&new_project_shell=sh",
+        )
+        assert response.status == 200u16
+        let projects: Vec<blood_vibe.store.Project> = blood_vibe.store.list_projects()?
+        assert projects.len() == 1u64
+        assert projects[0].name == "Gamma"
+        assert projects[0].root_path == "/work/gamma"
+        assert projects[0].default_shell == "sh"
+        let session: Option<blood_vibe.store.Session> = blood_vibe.store.get_session("session-1")?
+        assert session is .Some(s) && s.project_id == projects[0].id
+    }
+}
+
+test "POST sessions chat stores a single model turn" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_provider(seed_provider())?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "", "General chat"))?
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/chat",
+            "Content-Type: application/x-www-form-urlencoded",
+            "prompt=ping",
+        )
+        assert response.status == 200u16
+        assert response_text(response).contains("pong")
+        let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session("session-1")?
+        assert messages.len() == 2u64
+        assert messages[0].role == "user"
+        assert messages[1].role == "assistant"
+        assert messages[1].content == "pong"
+        assert messages[1].tool_calls_json == "[]"
+    }
+}
+
+test "POST sessions chat replays tool results and stores the final answer" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_provider(seed_provider())?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "", "General chat"))?
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"bogus\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/chat",
+            "Content-Type: application/x-www-form-urlencoded",
+            "prompt=ping",
+        )
+        assert response.status == 200u16
+        let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session("session-1")?
+        assert messages.len() >= 3u64
+        assert messages[0].role == "user"
+        assert messages[1].role == "assistant"
+        assert messages[1].tool_calls_json.contains("bogus")
+        assert messages[2].role == "tool"
+        assert messages[2].content.contains("unknown tool")
+    }
+}

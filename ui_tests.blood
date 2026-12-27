@@ -169,6 +169,7 @@ test "render_rail_projects lists projects with counts, quick actions, and add bu
         assert html.contains("/rail/chats?project_id=p-1")
         assert html.contains("/rail/files?project_id=p-1")
         assert html.contains("hx-post=\"/sessions/new\"")
+        assert html.contains("hx-vals='{\"project_id\":\"p-1\"}'")
         assert html.contains("hx-get=\"/modals/add-project\"")
     }
 }
@@ -229,6 +230,8 @@ test "render_rail_runs lists workflows, runs, jobs, and schedules" {
         let html: str = render_rail_runs("p-1")?
         assert html.contains("Diagnose")
         assert html.contains("hx-post=\"/workflows/launch\"")
+        assert html.contains("hx-target=\"#drawer-content\"")
+        assert html.contains("onclick=\"${DRAWER_OPEN}\"")
         assert html.contains("▶ Run")
         assert html.contains("/drawer/workflow/r-1")
         assert html.contains("/drawer/job/j-1")
@@ -246,6 +249,7 @@ test "render_rail_memory renders the search form and hit cards" {
 
         let empty: str = render_rail_memory("p-1", "", false)?
         assert empty.contains("hx-get=\"/rail/memory\"")
+        assert empty.contains("name=\"q\"")
         assert empty.contains("All Projects")
 
         let hits: str = render_rail_memory("p-1", "alpha", false)?
@@ -272,17 +276,23 @@ test "render_session_stage renders toggles, messages, inline approval, and compo
         assert blood_vibe.store.create_pending_approval(make_pending("pa-1", "s-1"))? == 1
 
         let html: str = render_session_stage("s-1")?
-        assert html.contains("id=\"center-stage\"")
+        assert !html.contains("id=\"center-stage\"")
+        assert html.contains("breadcrumb")
         assert html.contains("Alpha")
         assert html.contains("hi there")
         assert html.contains("tool-pill")
         assert html.contains("hx-get=\"/sessions/s-1/settings\"")
+        assert html.contains("hx-get=\"/sessions/s-1/move-project\"")
         assert html.contains("diff-card")
         assert html.contains("Edit src/main.blood")
         assert html.contains("hx-post=\"/approvals/pa-1/approve\"")
         assert html.contains("hx-post=\"/approvals/pa-1/reject\"")
         assert html.contains("hx-post=\"/sessions/s-1/chat\"")
         assert html.contains("hx-target=\"#center-stage\"")
+        assert html.contains("/files/attach?project_id=p-1")
+        assert html.contains("hx-disabled-elt=\"find button[type='submit'], find textarea\"")
+        assert html.contains("htmx-indicator")
+        assert html.contains("hx-post=\"/sessions/s-1/stop\" hx-target=\"#center-stage\"")
 
         let settings_html: str = render_session_settings_modal("s-1")?
         assert settings_html.contains("hx-post=\"/sessions/s-1/toggles\"")
@@ -484,10 +494,51 @@ test "render_settings_models_modal renders roles, registered models, and the mod
     }
 }
 
-test "render_add_project_modal offers the project form with a default shell" {
+test "render_add_project_modal closes and refreshes the projects rail" {
     let html: str = render_add_project_modal()
     assert html.contains("hx-post=\"/projects\"")
+    assert html.contains("hx-target=\"#rail-content\"")
+    assert html.contains("hx-on::after-request=\"document.getElementById('modal-root').innerHTML=''\"")
     assert html.contains("name=\"root_path\"")
     assert html.contains("value=\"cmd.exe\"")
     assert html.contains("name=\"default_model\"")
+}
+
+test "render_session_stage renders a tool pill for an assistant turn that only called tools" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_session(make_session("s-1", "", "Tool chat", "gpt-4o"))? == 1
+        let message: blood_vibe.store.Message = make_message("m-1", "s-1", "assistant", "")
+        message.tool_calls_json = "[{\"id\":\"call-1\",\"name\":\"read_file\",\"arguments_json\":\"{}\"}]"
+        assert blood_vibe.store.create_message(message)? == 1
+
+        let html: str = render_session_stage("s-1")?
+        assert html.contains("Calling tools:")
+        assert html.contains("read_file")
+        assert !html.contains("message-assistant\"><div class=\"message-meta\">")
+    }
+}
+
+test "render_move_project_modal offers existing and new project forms" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
+        assert blood_vibe.store.create_project(make_project("p-2", "Beta", "/work/beta"))? == 1
+        assert blood_vibe.store.create_session(make_session("s-1", "p-1", "Hello", "gpt"))? == 1
+
+        let html: str = render_move_project_modal("s-1")?
+        assert html.contains("Move to Project")
+        assert html.contains("hx-post=\"/sessions/s-1/move-project\"")
+        assert html.contains("name=\"project_id\"")
+        assert html.contains("<option value=\"\">No project (General)</option>")
+        assert html.contains("value=\"p-1\" selected")
+        assert html.contains("value=\"p-2\"")
+        assert html.contains("name=\"new_project_name\"")
+        assert html.contains("name=\"new_project_root\"")
+        assert html.contains("name=\"new_project_shell\" value=\"cmd.exe\"")
+        assert html.contains("Create &amp; Move")
+
+        let missing: str = render_move_project_modal("nope")?
+        assert missing.contains("Session not found.")
+    }
 }

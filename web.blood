@@ -73,33 +73,7 @@ pub fn render_shell(title: str, active_tab: str, rail_html: str, center_html: st
             </aside>
 
             <main id="center-stage" class="center-stage">
-                <header class="top-bar">
-                    <div class="session-context">
-                        <span class="badge project-pill">Project</span>
-                        <span class="topbar-title">Workspace</span>
-                    </div>
-                    <div class="top-bar-actions">
-                        <button type="button" class="button button-ghost" hx-get="/workflows" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">Workflows</button>
-                    </div>
-                </header>
-                <section id="chat-stream" class="chat-stream" aria-label="Chat stream" aria-live="polite">
-                    <div class="chat-stream-inner">${center_html}</div>
-                </section>
-                <form class="composer" hx-post="/chat" hx-target="#chat-stream" hx-swap="beforeend">
-                    <div class="composer-inner">
-                        <div class="composer-box">
-                            <textarea class="composer-input" name="prompt" aria-label="Message" placeholder="Ask, attach @file, or run /workflow &lt;name&gt;" onkeydown="if(event.key==='Enter'&amp;&amp;!event.shiftKey&amp;&amp;!event.isComposing){event.preventDefault();if(this.value.trim()){htmx.trigger(this.form,'submit');}}"></textarea>
-                            <div class="composer-toolbar">
-                                <span class="composer-hint">Enter to send · Shift+Enter newline · @file · /workflow</span>
-                                <div class="composer-actions">
-                                    <button type="button" class="button button-ghost" hx-get="/files/attach" hx-target="#modal-root">@ Attach</button>
-                                    <button type="button" class="button button-danger" hx-post="/chat/stop">Stop</button>
-                                    <button type="submit" class="button button-primary">Send</button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </form>
+                ${center_html}
             </main>
 
             <button type="button" class="drawer-scrim" aria-label="Close contextual drawer" onclick="document.getElementById('app-shell').classList.remove('drawer-open')"></button>
@@ -182,6 +156,18 @@ pub fn render_shell(title: str, active_tab: str, rail_html: str, center_html: st
                 bvClosePickers(null);
                 var mr = document.getElementById('modal-root');
                 if (mr && mr.innerHTML) mr.innerHTML = '';
+                var shell = document.getElementById('app-shell');
+                if (shell) shell.classList.remove('drawer-open');
+            }
+        });
+        function bvScrollChatBottom() {
+            var stream = document.getElementById('chat-stream');
+            if (stream) stream.scrollTop = stream.scrollHeight;
+        }
+        document.addEventListener('DOMContentLoaded', bvScrollChatBottom);
+        document.body.addEventListener('htmx:afterSwap', function(e) {
+            if (e.detail && e.detail.target && (e.detail.target.id === 'center-stage' || e.detail.target.id === 'chat-stream')) {
+                bvScrollChatBottom();
             }
         });
         </script>

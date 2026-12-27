@@ -1191,3 +1191,47 @@ code {
   font-size: 0.82rem;
   opacity: 0.65;
 }
+
+/* UX audit fixes: prevent rail item clipping, breadcrumb, and light-mode picker */
+.rail-list-item {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+}
+
+.breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.breadcrumb-sep {
+  opacity: 0.45;
+  user-select: none;
+}
+
+.htmx-indicator {
+  display: none;
+  font-size: 0.8rem;
+  opacity: 0.8;
+}
+
+.htmx-request .htmx-indicator,
+.htmx-request.htmx-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+@media (prefers-color-scheme: light) {
+  .model-picker-menu {
+    background: #ffffff;
+    border-color: #d0d5dd;
+    color: #111827;
+  }
+  .model-picker-option:hover {
+    background: rgba(0, 0, 0, 0.06);
+  }
+}
