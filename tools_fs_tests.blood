@@ -1,0 +1,275 @@
+/// Slice 2A tests: the cwd path jail, list_files BFS and skips, read_file line
+/// ranges and anchors, FNV-1a anchors, and anchored edit planning/apply.
+namespace blood_vibe.tools_fs;
+
+// ---------------------------------------------------------------------------
+// Path jail
+// ---------------------------------------------------------------------------
+
+test "resolve_jailed_path keeps relative paths inside and folds .." {
+    assert resolve_jailed_path("/home/user/project", "src/main.blood")? == "/home/user/project/src/main.blood"
+    assert resolve_jailed_path("/home/user/project", "sub/../inside")? == "/home/user/project/inside"
+    assert resolve_jailed_path("/home/user/project", "/home/user/project/src")? == "/home/user/project/src"
+    assert resolve_jailed_path("/home/user/project", "./a/./b")? == "/home/user/project/a/b"
+}
+
+test "resolve_jailed_path rejects escaping relative and absolute paths" {
+    let rel_escape: bool = try {
+        let _ = resolve_jailed_path("/home/user/project", "../outside")?
+        false
+    } catch {
+        ToolError.OutsideRoot => true,
+        _ => false,
+    }
+    assert rel_escape
+
+    let abs_escape: bool = try {
+        let _ = resolve_jailed_path("/home/user/project", "/etc/passwd")?
+        false
+    } catch {
+        ToolError.OutsideRoot => true,
+        _ => false,
+    }
+    assert abs_escape
+}
+
+test "resolve_jailed_path normalizes windows separators" {
+    let inside: str = resolve_jailed_path("C:\\work\\proj", "src\\main.blood")?
+    assert inside == "C:\\work\\proj\\src\\main.blood"
+    let denied: bool = try {
+        let _ = resolve_jailed_path("C:\\work\\proj", "..\\..\\Windows\\system32")?
+        false
+    } catch {
+        ToolError.OutsideRoot => true,
+        _ => false,
+    }
+    assert denied
+}
+
+// ---------------------------------------------------------------------------
+// Anchors
+// ---------------------------------------------------------------------------
+
+test "line_hash4 is FNV-1a low 16 bits in lowercase hex" {
+    assert line_hash4("") == "9dc5"
+    assert line_hash4("a") == "292c"
+    assert line_hash4("hello world") == "3fa7"
+    assert line_hash4("§") == "b506"
+    assert line_hash4("def foo():") == "cd9f"
+}
+
+test "format_anchor renders line, hash and content" {
+    assert format_anchor(7, "return 1") == "7:${line_hash4("return 1")}§return 1"
+    assert format_anchor(1, "") == "1:9dc5§"
+}
+
+// ---------------------------------------------------------------------------
+// list_files
+// ---------------------------------------------------------------------------
+
+test "list_files walks breadth-first and skips hidden and vendor directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/src/keep")?
+        std.sys.Fs.make_dir_all("/proj/src/node_modules")?
+        std.sys.Fs.make_dir_all("/proj/.git")?
+        std.sys.Fs.make_dir_all("/proj/.hidden")?
+        std.sys.write_text("/proj/top.txt", "one\ntwo\n")?
+        std.sys.write_text("/proj/src/main.blood", "a\nb\nc\n")?
+        std.sys.write_text("/proj/src/keep/util.blood", "x\n")?
+        std.sys.write_text("/proj/src/node_modules/dep.js", "noop\n")?
+        std.sys.write_text("/proj/.git/config", "[core]\n")?
+        let roots: Vec<str> = []
+        let listing: str = list_files("/proj", roots, true)?
+        let want: str = "src/\ntop.txt\t2\nsrc/keep/\nsrc/main.blood\t3\nsrc/keep/util.blood\t1\n"
+        assert listing == want
+        assert !listing.contains("node_modules")
+        assert !listing.contains(".git")
+        assert !listing.contains(".hidden")
+    }
+}
+
+test "list_files non-recursive lists only immediate entries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/src/deep")?
+        std.sys.write_text("/proj/src/deep/x.txt", "x\n")?
+        std.sys.write_text("/proj/src/a.txt", "a\n")?
+        let listing: str = list_files("/proj", ["src"], false)?
+        assert listing == "src/a.txt\t1\nsrc/deep/\n"
+    }
+}
+
+test "list_files caps at 200 entries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/many")?
+        let i: u64 = 0
+        while i < 250 {
+            std.sys.write_text("/many/f${i}.txt", "x\n")?
+            i += 1
+        }
+        let roots: Vec<str> = []
+        let listing: str = list_files("/many", roots, false)?
+        assert listing.lines().len() == 200
+    }
+}
+
+test "list_files allows an explicitly requested hidden root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/.cfg")?
+        std.sys.write_text("/proj/.cfg/init.txt", "a\n")?
+        let listing: str = list_files("/proj", [".cfg"], true)?
+        assert listing == ".cfg/init.txt\t1\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// read_file
+// ---------------------------------------------------------------------------
+
+test "read_file returns inclusive ranges and optional anchors" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/a.txt", "alpha\nbeta\ngamma\n")?
+        assert read_file("/proj", "a.txt", 2, 3, false)? == "beta\ngamma\n"
+        assert read_file("/proj", "a.txt", 0, 0, false)? == "alpha\nbeta\ngamma\n"
+        assert read_file("/proj", "a.txt", 2, 0, false)? == "beta\ngamma\n"
+        let anchored: str = read_file("/proj", "a.txt", 1, 2, true)?
+        assert anchored == "${format_anchor(1, "alpha")}\n${format_anchor(2, "beta")}\n"
+    }
+}
+
+test "read_file caps output at 50 KiB" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/big.txt", std.text.repeat("x", 60000))?
+        let out: str = read_file("/proj", "big.txt", 1, 0, false)?
+        assert out.len() == 51200u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// edit planning and apply
+// ---------------------------------------------------------------------------
+
+test "plan_edit_file replaces, inserts after, inserts before, then applies" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/code.txt", "one\ntwo\nthree\n")?
+        let edits: Vec<LineEdit> = [
+            LineEdit { kind: .Replace, anchor: format_anchor(2, "two"), end_anchor: format_anchor(2, "two"), text: "TWO" },
+            LineEdit { kind: .InsertAfter, anchor: format_anchor(1, "one"), end_anchor: "", text: "one-and-a-half" },
+            LineEdit { kind: .InsertBefore, anchor: format_anchor(3, "three"), end_anchor: "", text: "two-and-a-half" },
+        ]
+        let plan: EditPlan = plan_edit_file("/proj", "code.txt", edits)?
+        assert plan.new_content == "one\none-and-a-half\nTWO\ntwo-and-a-half\nthree\n"
+        assert plan.unified_diff.contains("--- a/code.txt")
+        assert plan.unified_diff.contains("+++ b/code.txt")
+        assert plan.unified_diff.contains("-two")
+        assert plan.unified_diff.contains("+TWO")
+        assert plan.unified_diff.contains("+one-and-a-half")
+        assert plan.unified_diff.contains("+two-and-a-half")
+        // Nothing touches disk until the approval gate applies the plan.
+        assert std.sys.Fs.read_text("/proj/code.txt")? == "one\ntwo\nthree\n"
+        apply_edit_plan(plan)?
+        assert std.sys.Fs.read_text("/proj/code.txt")? == "one\none-and-a-half\nTWO\ntwo-and-a-half\nthree\n"
+    }
+}
+
+test "plan_edit_file replaces a range and can delete a line" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/code.txt", "one\ntwo\nthree\n")?
+        let range_edit: Vec<LineEdit> = [
+            LineEdit {
+                kind: .Replace
+                anchor: format_anchor(2, "two")
+                end_anchor: format_anchor(3, "three")
+                text: "two-three\nmore"
+            },
+        ]
+        let plan: EditPlan = plan_edit_file("/proj", "code.txt", range_edit)?
+        assert plan.new_content == "one\ntwo-three\nmore\n"
+
+        let delete_edit: Vec<LineEdit> = [
+            LineEdit { kind: .Replace, anchor: format_anchor(2, "two"), end_anchor: format_anchor(2, "two"), text: "" },
+        ]
+        let plan2: EditPlan = plan_edit_file("/proj", "code.txt", delete_edit)?
+        assert plan2.new_content == "one\nthree\n"
+    }
+}
+
+test "plan_edit_file rejects stale anchors" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/code.txt", "one\ntwo\n")?
+        let stale: Vec<LineEdit> = [
+            LineEdit {
+                kind: .Replace
+                anchor: "2:0000§WRONG"
+                end_anchor: format_anchor(2, "two")
+                text: "x"
+            },
+        ]
+        let rejected: bool = try {
+            let _ = plan_edit_file("/proj", "code.txt", stale)?
+            false
+        } catch {
+            ToolError.InvalidAnchor(_) => true,
+            _ => false,
+        }
+        assert rejected
+    }
+}
+
+test "plan_edit_file rejects overlapping edits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/code.txt", "one\ntwo\nthree\n")?
+
+        let same_line: Vec<LineEdit> = [
+            LineEdit { kind: .Replace, anchor: format_anchor(2, "two"), end_anchor: format_anchor(2, "two"), text: "A" },
+            LineEdit { kind: .Replace, anchor: format_anchor(2, "two"), end_anchor: format_anchor(2, "two"), text: "B" },
+        ]
+        let rejected: bool = try {
+            let _ = plan_edit_file("/proj", "code.txt", same_line)?
+            false
+        } catch {
+            ToolError.Overlap(_) => true,
+            _ => false,
+        }
+        assert rejected
+
+        let interior: Vec<LineEdit> = [
+            LineEdit { kind: .Replace, anchor: format_anchor(2, "two"), end_anchor: format_anchor(3, "three"), text: "X" },
+            LineEdit { kind: .InsertAfter, anchor: format_anchor(2, "two"), end_anchor: "", text: "mid" },
+        ]
+        let rejected2: bool = try {
+            let _ = plan_edit_file("/proj", "code.txt", interior)?
+            false
+        } catch {
+            ToolError.Overlap(_) => true,
+            _ => false,
+        }
+        assert rejected2
+    }
+}
+
+test "apply_edit_plan refuses a plan whose file changed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/code.txt", "one\ntwo\n")?
+        let edits: Vec<LineEdit> = [
+            LineEdit { kind: .Replace, anchor: format_anchor(1, "one"), end_anchor: format_anchor(1, "one"), text: "ONE" },
+        ]
+        let plan: EditPlan = plan_edit_file("/proj", "code.txt", edits)?
+        std.sys.write_text("/proj/code.txt", "changed\n")?
+        let rejected: bool = try {
+            apply_edit_plan(plan)?
+            false
+        } catch {
+            ToolError.InvalidAnchor(_) => true,
+            _ => false,
+        }
+        assert rejected
+        assert std.sys.Fs.read_text("/proj/code.txt")? == "changed\n"
+    }
+}

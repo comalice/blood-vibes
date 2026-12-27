@@ -1,0 +1,334 @@
+namespace blood_vibe.tools_exec
+
+const MAX_SEARCH_MATCHES: u64 = 30
+const MAX_SEARCH_OUTPUT_BYTES: u64 = 100 * 1024
+
+@derive(std.Eq, std.Show)
+pub enum ExecToolError {
+    OutsideRoot
+    BadRegex(str)
+    Io(str)
+    BadInput(str)
+}
+
+@overflow(wrap)
+pub fn line_hash4(content: str) -> str {
+    let bytes: [u8] = content
+    let hash: u32 = 2166136261u32
+    for byte in bytes {
+        hash = (hash ^ byte.to_u32()) * 16777619u32
+    }
+
+    let low: u32 = hash & 65535u32
+    let digits: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out: str = std.text.with_capacity(4)
+    out.push(digits[((low >> 12) & 15u32).to_u64()])
+    out.push(digits[((low >> 8) & 15u32).to_u64()])
+    out.push(digits[((low >> 4) & 15u32).to_u64()])
+    out.push(digits[(low & 15u32).to_u64()])
+    out
+}
+
+pub fn format_anchor(line_num: u64, content: str) -> str {
+    "${line_num}:${line_hash4(content)}§${content}"
+}
+
+pub fn matches_glob(filename: str, pattern: str) -> bool {
+    if pattern.is_empty() { return true }
+
+    let name: Vec<u32> = Vec.new()
+    for c: u32 in filename.chars() { name.push(c) }
+    let glob: Vec<u32> = Vec.new()
+    for c: u32 in pattern.chars() { glob.push(c) }
+
+    let n: u64 = 0
+    let p: u64 = 0
+    let star: Option<u64> = .None
+    let star_name: u64 = 0
+    while n < name.len() {
+        if p < glob.len() && (glob[p] == 63u32 || glob[p] == name[n]) {
+            p += 1
+            n += 1
+        } else if p < glob.len() && glob[p] == 42u32 {
+            star = .Some(p)
+            p += 1
+            star_name = n
+        } else if star is .Some(star_at) {
+            p = star_at + 1
+            star_name += 1
+            n = star_name
+        } else {
+            return false
+        }
+    }
+    while p < glob.len() && glob[p] == 42u32 { p += 1 }
+    p == glob.len()
+}
+
+priv struct SearchState {
+    output: str
+    matches: u64
+    done: bool
+}
+
+priv fn io_error(action: str, path: str) -> ExecToolError {
+    ExecToolError.Io("${action}: ${path}")
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { ExecToolError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { path: failed_path, .. } => fail io_error("cannot access", failed_path),
+    }
+}
+
+priv fn fs_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { ExecToolError } {
+    try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { path: failed_path, .. } => fail io_error("cannot stat", failed_path),
+    }
+}
+
+priv fn fs_list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { ExecToolError } {
+    try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { path: failed_path, .. } => fail io_error("cannot list", failed_path),
+    }
+}
+
+priv fn fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ExecToolError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { path: failed_path, .. } => fail io_error("cannot read", failed_path),
+    }
+}
+
+priv fn fs_resolve(path: str) -> str needs { std.sys.Fs } fails { ExecToolError } {
+    try {
+        std.path.resolve(path)?
+    } catch {
+        std.sys.IoError { path: failed_path, .. } => fail io_error("cannot resolve", failed_path),
+    }
+}
+
+priv fn has_parent_component(path: str) -> bool {
+    for component in path.replace("\\", "/").split("/") {
+        if component == ".." { return true }
+    }
+    false
+}
+
+priv fn path_within(root: str, path: str) -> bool {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let relative: str = std.path.relative_in(flavor, root, path)
+    if relative == "." { return true }
+    if relative.is_empty() || std.path.is_abs_in(flavor, relative) { return false }
+    !has_parent_component(relative)
+}
+
+priv fn resolve_search_path(root: str, requested: str) -> str needs { std.sys.Fs } fails { ExecToolError } {
+    if has_parent_component(requested) { fail .OutsideRoot }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let lexical: str = if std.path.is_abs_in(flavor, requested) {
+        std.path.normalize_in(flavor, requested)
+    } else {
+        std.path.normalize_in(flavor, std.path.join_in(flavor, root, requested))
+    }
+    if !path_within(root, lexical) { fail .OutsideRoot }
+
+    let resolved: str = fs_resolve(lexical)?
+    if !path_within(root, resolved) { fail .OutsideRoot }
+    resolved
+}
+
+priv fn skipped_dir(entry: std.sys.DirEntry) -> bool {
+    if entry.hidden || entry.name.starts_with(".") { return true }
+    entry.name == "node_modules"
+        || entry.name == ".git"
+        || entry.name == "target"
+        || entry.name == "dist"
+        || entry.name == "build"
+        || entry.name == "__pycache__"
+        || entry.name == ".blood"
+        || entry.name == "vendor"
+}
+
+priv fn append_output(mut state: SearchState, text: str) -> bool {
+    if state.done { return false }
+    if state.output.len() + text.len() > MAX_SEARCH_OUTPUT_BYTES {
+        state.done = true
+        return false
+    }
+    state.output.push(text)
+    true
+}
+
+priv fn search_file(
+    root: str,
+    path: str,
+    matcher: regex.Matcher,
+    file_glob: str,
+    context_lines: u64,
+    include_anchors: bool,
+    mut state: SearchState,
+) -> () needs { std.sys.Fs } fails { ExecToolError } {
+    if state.done { return }
+    let filename: str = std.path.file_name_in(std.path.host_flavor(), path) ?? path
+    if !matches_glob(filename, file_glob) { return }
+
+    let bytes: Vec<u8> = fs_read(path)?
+    if bytes.contains(0u8) { return }
+    let content: str = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => return,
+    }
+    let lines: Vec<str> = content.lines()
+    let selected: Vec<u64> = Vec.new()
+    let selected_match: Vec<bool> = Vec.filled(lines.len(), false)
+    for i in 0..lines.len() {
+        if regex.is_match(matcher, lines[i]) {
+            if state.matches >= MAX_SEARCH_MATCHES { break }
+            selected.push(i)
+            selected_match[i] = true
+            state.matches += 1
+            if state.matches >= MAX_SEARCH_MATCHES { break }
+        }
+    }
+    if selected.is_empty() { return }
+
+    let emit: Vec<bool> = Vec.filled(lines.len(), false)
+    for index in selected {
+        let start: u64 = if context_lines > index { 0 } else { index - context_lines }
+        let after: u64 = if context_lines > lines.len() - index - 1 {
+            lines.len() - index - 1
+        } else {
+            context_lines
+        }
+        let end: u64 = index + after + 1
+        for line_index in start..end { emit[line_index] = true }
+    }
+
+    let relative: str = std.path.relative_in(std.path.host_flavor(), root, path)
+    if !append_output(mut state, "${relative}\n") { return }
+    let previous: Option<u64> = .None
+    for i in 0..lines.len() {
+        if !emit[i] { continue }
+        if previous is .Some(prev) && i > prev + 1 {
+            if !append_output(mut state, "---\n") { return }
+        }
+        let line_num: u64 = i + 1
+        let rendered: str = if include_anchors {
+            "${format_anchor(line_num, lines[i])}\n"
+        } else if selected_match[i] {
+            "${line_num}:${lines[i]}\n"
+        } else {
+            "${line_num}-${lines[i]}\n"
+        }
+        if !append_output(mut state, rendered) { return }
+        previous = .Some(i)
+    }
+}
+
+priv fn walk_dir(
+    root: str,
+    dir: str,
+    matcher: regex.Matcher,
+    file_glob: str,
+    context_lines: u64,
+    include_anchors: bool,
+    mut state: SearchState,
+) -> () needs { std.sys.Fs } fails { ExecToolError } {
+    if state.done { return }
+    let entries: Vec<std.sys.DirEntry> = fs_list(dir)?
+    for entry in entries {
+        if state.done { return }
+        if entry.kind is .Symlink { continue }
+        let path: str = std.path.join_in(std.path.host_flavor(), dir, entry.name)
+        if entry.kind is .Dir {
+            if skipped_dir(entry) { continue }
+            walk_dir(root, path, matcher, file_glob, context_lines, include_anchors, mut state)?
+        } else if entry.kind is .File {
+            if entry.hidden || entry.name.starts_with(".") { continue }
+            search_file(root, path, matcher, file_glob, context_lines, include_anchors, mut state)?
+        }
+        if state.matches >= MAX_SEARCH_MATCHES { state.done = true }
+    }
+}
+
+pub fn search_files(project_root: str, paths: Vec<str>, pattern: str, file_glob: str, context_lines: u64, include_anchors: bool) -> str needs { std.sys.Fs } fails { ExecToolError } {
+    if project_root.is_empty() { fail .BadInput("project_root is empty") }
+    let matcher: regex.Matcher = try {
+        regex.Matcher.compile(pattern, regex.CompileOptions {})?
+    } catch {
+        regex.Refused { why, .. } => fail .BadRegex(why),
+    }
+    let root: str = fs_resolve(project_root)?
+    let state: SearchState = SearchState { output: "", matches: 0, done: false }
+
+    if paths.is_empty() {
+        let stat: std.sys.Stat = fs_stat(root)?
+        if stat.kind is .Dir {
+            walk_dir(root, root, matcher, file_glob, context_lines, include_anchors, mut state)?
+        } else if stat.kind is .File {
+            search_file(root, root, matcher, file_glob, context_lines, include_anchors, mut state)?
+        } else {
+            fail .BadInput("search path is not a regular file or directory: ${project_root}")
+        }
+    } else {
+        for requested in paths {
+            if state.done { break }
+            let path: str = resolve_search_path(root, requested)?
+            let stat: std.sys.Stat = fs_stat(path)?
+            if stat.kind is .Dir {
+                walk_dir(root, path, matcher, file_glob, context_lines, include_anchors, mut state)?
+            } else if stat.kind is .File {
+                search_file(root, path, matcher, file_glob, context_lines, include_anchors, mut state)?
+            } else {
+                fail .BadInput("search path is not a regular file or directory: ${requested}")
+            }
+            if state.matches >= MAX_SEARCH_MATCHES { state.done = true }
+        }
+    }
+    state.output
+}
+
+@derive(std.Eq, std.Show)
+pub struct ShellResult {
+    pub exit_code: i64
+    pub stdout: str
+    pub stderr: str
+}
+
+priv fn shell_result(move output: std.sys.Output) -> ShellResult {
+    let exit_code: i64 = match output.status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        .Unknown => -1,
+    }
+    ShellResult { exit_code, stdout: output.stdout, stderr: output.stderr }
+}
+
+pub fn run_shell(project_root: str, shell: str, command: str) -> ShellResult needs { std.sys.Process, std.sys.Fs } fails { ExecToolError } {
+    if project_root.is_empty() { fail .BadInput("project_root is empty") }
+    if !fs_exists(project_root)? { fail .BadInput("project_root does not exist: ${project_root}") }
+
+    let program: str = if shell.is_empty() { "sh" } else { shell }
+    let flag: str = if program == "cmd.exe" { "/C" } else { "-c" }
+    let cmd: std.sys.Command = std.sys.command(program)
+    std.sys.arg(mut cmd, flag)
+    std.sys.arg(mut cmd, command)
+    std.sys.in_dir(mut cmd, project_root)
+
+    let output: std.sys.Output = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { path, .. } => fail io_error("cannot run shell", path),
+        std.sys.Nonzero { output } => output,
+    }
+    shell_result(move output)
+}

@@ -1,0 +1,658 @@
+/// Slice 2A filesystem coding tools: cwd path jail, directory listing, bounded
+/// reads with stable hash-based line anchors, and anchored unified-diff editing.
+///
+/// Anchors are deterministic: `format_anchor` writes `line:hash4§content`, and
+/// `search_files` (a later slice) shares the same `line_hash4` derivation so every
+/// tool speaks one coordinate system.
+///
+/// Edits are planned first (`plan_edit_file`) and only written when the approval
+/// gate calls `apply_edit_plan`, so the diff can be shown before disk changes.
+namespace blood_vibe.tools_fs;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Every filesystem-tool failure. `Io` carries the failing path; the rest are
+/// jail, lookup, anchor, overlap or input violations.
+@derive(Eq, Show)
+pub enum ToolError {
+    /// The requested path escapes `project_root`.
+    OutsideRoot
+    /// Nothing stands at the requested path.
+    NotFound
+    /// The OS filesystem call failed; the string is the path it named.
+    Io(str)
+    /// An anchor did not match the current file line number, hash and content.
+    InvalidAnchor(str)
+    /// Two anchored edits touched the same original line or insertion point.
+    Overlap(str)
+    /// The request itself was malformed (empty root, reversed range, ...).
+    BadInput(str)
+}
+
+priv fn io_failure(kind: std.sys.IoKind, path: str) -> ToolError {
+    if kind == std.sys.IoKind.NotFound {
+        ToolError.NotFound
+    } else {
+        ToolError.Io(path.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path jail
+// ---------------------------------------------------------------------------
+
+/// Chooses the path syntax from the project root: a fully-qualified or
+/// backslash-bearing root is Windows, everything else is POSIX.
+priv fn path_flavor(root: str) -> std.path.PathFlavor {
+    if std.path.is_fully_qualified_win(root) {
+        std.path.PathFlavor.Windows
+    } else if root.contains("\\") {
+        std.path.PathFlavor.Windows
+    } else {
+        std.path.PathFlavor.Posix
+    }
+}
+
+/// Normalizes `rel_path` against `project_root` and refuses anything that leaves
+/// it, lexically folding `.`, `..` and both slash kinds.
+///
+/// An absolute `rel_path` is accepted only when it already sits under the root.
+/// The result is the normalized absolute path inside the jail.
+pub fn resolve_jailed_path(project_root: str, rel_path: str) -> str fails { ToolError } {
+    if project_root.is_empty() {
+        fail .BadInput("project root must not be empty")
+    }
+    let flavor: std.path.PathFlavor = path_flavor(project_root)
+    let root_norm: str = std.path.normalize_in(flavor, project_root)
+    let target: str = if std.path.is_abs_in(flavor, rel_path) {
+        std.path.normalize_in(flavor, rel_path)
+    } else {
+        std.path.normalize_in(flavor, std.path.join_in(flavor, root_norm, rel_path))
+    }
+    if target == root_norm {
+        return target
+    }
+    if std.path.is_under_in(flavor, target, root_norm) {
+        return target
+    }
+    fail .OutsideRoot
+}
+
+// ---------------------------------------------------------------------------
+// Stable line anchors
+// ---------------------------------------------------------------------------
+
+/// FNV-1a 32-bit over the UTF-8 bytes of `content`, rendered as the low 16 bits
+/// in four lowercase hex characters. Pure and deterministic, so search_files,
+/// read_file and edit_file all agree on a line's identity.
+pub fn line_hash4(content: str) -> str {
+    let hash: u32 = 2166136261
+    let n: u64 = content.len()
+    let i: u64 = 0
+    while i < n {
+        hash = hash ^ content.byte(i).to_u32()
+        hash = hash.wrapping_mul(16777619u32)
+        i += 1
+    }
+    let low: u64 = (hash & 0xffffu32).to_u64()
+    let out: str = std.text.with_capacity(4)
+    out.push_scalar(std.enc.hex_digit_lower((low >> 12) & 0xf).to_u32())
+    out.push_scalar(std.enc.hex_digit_lower((low >> 8) & 0xf).to_u32())
+    out.push_scalar(std.enc.hex_digit_lower((low >> 4) & 0xf).to_u32())
+    out.push_scalar(std.enc.hex_digit_lower(low & 0xf).to_u32())
+    out
+}
+
+/// The stable, opaque coordinate for one 1-based source line:
+/// `"<line_num>:<hash4>§<content>"`.
+pub fn format_anchor(line_num: u64, content: str) -> str {
+    "${line_num}:${line_hash4(content)}§${content}"
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers
+// ---------------------------------------------------------------------------
+
+priv fn read_text_tool(abs: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    try {
+        std.sys.Fs.read_text(abs)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure(kind, path),
+        std.Malformed { .. } => fail .BadInput("file is not UTF-8 text"),
+    }
+}
+
+priv fn stat_kind(abs: str) -> std.sys.FileKind needs { std.sys.Fs } fails { ToolError } {
+    try {
+        std.sys.Fs.stat(abs)?.kind
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure(kind, path),
+    }
+}
+
+/// Line count for a text file, or `"-"` when the file is binary or unreadable.
+priv fn line_count_marker(abs: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let content: str = try {
+        std.sys.Fs.read_text(abs)?
+    } catch {
+        std.sys.IoError { .. } => return "-",
+        std.Malformed { .. } => return "-",
+    }
+    "${content.lines().len()}"
+}
+
+priv fn is_vendor_dir(name: str) -> bool {
+    name == "node_modules"
+        || name == ".git"
+        || name == "target"
+        || name == "dist"
+        || name == "build"
+        || name == "__pycache__"
+        || name == ".blood"
+        || name == "vendor"
+}
+
+// ---------------------------------------------------------------------------
+// list_files
+// ---------------------------------------------------------------------------
+
+/// Breadth-first listing of `paths` (relative to `project_root`, defaulting to
+/// the root). Hidden entries (leading `.`) and vendor/generated directories are
+/// skipped, except when a hidden path is explicitly named as a root. Text files
+/// carry a line count; ordering is deterministic (name-sorted per directory).
+/// At most 200 entries are emitted. One line per entry:
+/// `<rel_path>/` for a directory and `<rel_path>\t<lines>` for a file.
+pub fn list_files(project_root: str, paths: Vec<str>, recursive: bool) -> str
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    let flavor: std.path.PathFlavor = path_flavor(project_root)
+    let root_abs: str = resolve_jailed_path(project_root, "")?
+    let out: str = ""
+    let count: u64 = 0
+    let queue: Vec<str> = Vec.new()
+    let roots: Vec<str> = if paths.is_empty() {
+        let only_root: Vec<str> = ["."]
+        only_root
+    } else {
+        paths
+    }
+
+    for p in roots {
+        let abs: str = resolve_jailed_path(project_root, p)?
+        let kind: std.sys.FileKind = stat_kind(abs)?
+        if kind == std.sys.FileKind.Dir {
+            queue.push(abs)
+        } else if kind == std.sys.FileKind.File {
+            let rel: str = std.path.relative_in(flavor, root_abs, abs)
+            out.push(rel)
+            out.push("\t")
+            out.push(line_count_marker(abs)?)
+            out.push("\n")
+            count += 1
+        }
+    }
+
+    let qi: u64 = 0
+    while qi < queue.len() {
+        if count >= 200 {
+            break
+        }
+        let dir_abs: str = queue.get_cloned(qi) ?? ""
+        qi += 1
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(dir_abs)?
+        } catch {
+            std.sys.IoError { kind, path } => fail io_failure(kind, path),
+        }
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        for e in entries {
+            if count >= 200 {
+                break
+            }
+            let child_abs: str = std.path.join_in(flavor, dir_abs, e.name)
+            if e.kind == std.sys.FileKind.Dir {
+                if is_vendor_dir(e.name) || e.name.starts_with(".") {
+                    continue
+                }
+                let rel: str = std.path.relative_in(flavor, root_abs, child_abs)
+                out.push(rel)
+                out.push("/\n")
+                count += 1
+                if recursive {
+                    queue.push(child_abs)
+                }
+            } else if e.kind == std.sys.FileKind.File {
+                if e.name.starts_with(".") {
+                    continue
+                }
+                let rel: str = std.path.relative_in(flavor, root_abs, child_abs)
+                out.push(rel)
+                out.push("\t")
+                out.push(line_count_marker(child_abs)?)
+                out.push("\n")
+                count += 1
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// read_file
+// ---------------------------------------------------------------------------
+
+/// Appends `text` then `suffix` to `out` while staying under `cap` bytes,
+/// trimming on a UTF-8 boundary. Returns whether everything fit.
+priv fn append_capped(mut out: str, text: str, suffix: str, cap: u64) -> bool {
+    if out.len() >= cap {
+        return false
+    }
+    let remaining: u64 = cap - out.len()
+    let combined: u64 = text.len() + suffix.len()
+    if combined <= remaining {
+        out.push(text)
+        out.push(suffix)
+        return true
+    }
+    let limit: u64 = if remaining > text.len() { text.len() } else { remaining }
+    let safe: u64 = std.text.floor_char_boundary(text, limit)
+    out.push(text[0..safe].clone())
+    return false
+}
+
+/// Reads a 1-based inclusive line range of a jailed file. `start_line == 0`
+/// means line 1 and `end_line == 0` means end of file. Output is capped at
+/// 50 KiB on whole-line boundaries. With `include_anchors`, each line is
+/// emitted through `format_anchor` so the caller can edit it by coordinate.
+pub fn read_file(
+    project_root: str,
+    rel_path: str,
+    start_line: u64,
+    end_line: u64,
+    include_anchors: bool,
+) -> str
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    let abs: str = resolve_jailed_path(project_root, rel_path)?
+    let content: str = read_text_tool(abs)?
+    let lines: Vec<str> = content.lines()
+    let total: u64 = lines.len()
+    let start: u64 = if start_line == 0 { 0 } else { start_line - 1 }
+    let end: u64 = if end_line == 0 {
+        total
+    } else if end_line > total {
+        total
+    } else {
+        end_line
+    }
+    let cap: u64 = 51200
+    let out: str = ""
+    let i: u64 = start
+    while i < end && i < total && out.len() < cap {
+        let line_num: u64 = i + 1
+        let line: str = lines.get_cloned(i) ?? ""
+        if include_anchors {
+            let _ = append_capped(mut out, format_anchor(line_num, line), "\n", cap)
+        } else {
+            let _ = append_capped(mut out, line, "\n", cap)
+        }
+        if out.len() >= cap {
+            break
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unified diff
+// ---------------------------------------------------------------------------
+
+/// Formats a unified-diff range: `start` alone when one line, `start,count`
+/// otherwise, with `start` pointing at the line before an empty range.
+priv fn range_text(start0: u64, count: u64) -> str {
+    let start: u64 = if count == 0 { start0 } else { start0 + 1 }
+    if count == 1 {
+        "$start"
+    } else {
+        "$start,$count"
+    }
+}
+
+priv fn common_prefix(a: Vec<str>, b: Vec<str>) -> u64 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        if (a.get_cloned(i) ?? "") != (b.get_cloned(i) ?? "") {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn common_suffix(a: Vec<str>, b: Vec<str>, prefix: u64) -> u64 {
+    let max: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let s: u64 = 0
+    while s < (max - prefix) {
+        if (a.get_cloned(a.len() - 1 - s) ?? "") != (b.get_cloned(b.len() - 1 - s) ?? "") {
+            break
+        }
+        s += 1
+    }
+    s
+}
+
+/// A minimal single-hunk unified diff (`--- a/<path>` / `+++ b/<path>`) with
+/// three lines of context. Adjacent changed regions collapse into one hunk;
+/// because anchored edits target one region this stays exact for our use.
+pub fn unified_diff(rel_path: str, old_text: str, new_text: str) -> str {
+    let old_lines: Vec<str> = old_text.lines()
+    let new_lines: Vec<str> = new_text.lines()
+    let out: str = ""
+    out.push("--- a/")
+    out.push(rel_path)
+    out.push("\n+++ b/")
+    out.push(rel_path)
+    out.push("\n")
+
+    let prefix: u64 = common_prefix(old_lines, new_lines)
+    let suffix: u64 = common_suffix(old_lines, new_lines, prefix)
+    let old_end: u64 = old_lines.len() - suffix
+    let new_end: u64 = new_lines.len() - suffix
+    if old_end == prefix && new_end == prefix {
+        return out
+    }
+
+    let before: u64 = if prefix >= 3 { 3 } else { prefix }
+    let after: u64 = if old_lines.len() - old_end >= 3 {
+        3
+    } else {
+        old_lines.len() - old_end
+    }
+    let start0: u64 = prefix - before
+    let old_count: u64 = before + (old_end - prefix) + after
+    let new_count: u64 = before + (new_end - prefix) + after
+    out.push("@@ -")
+    out.push(range_text(start0, old_count))
+    out.push(" +")
+    out.push(range_text(start0, new_count))
+    out.push(" @@\n")
+
+    let i: u64 = start0
+    while i < prefix {
+        out.push(" ")
+        out.push(old_lines.get_cloned(i) ?? "")
+        out.push("\n")
+        i += 1
+    }
+    let j: u64 = prefix
+    while j < old_end {
+        out.push("-")
+        out.push(old_lines.get_cloned(j) ?? "")
+        out.push("\n")
+        j += 1
+    }
+    let k: u64 = prefix
+    while k < new_end {
+        out.push("+")
+        out.push(new_lines.get_cloned(k) ?? "")
+        out.push("\n")
+        k += 1
+    }
+    let m: u64 = old_end
+    let stop: u64 = old_end + after
+    while m < stop {
+        out.push(" ")
+        out.push(old_lines.get_cloned(m) ?? "")
+        out.push("\n")
+        m += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// edit_file planning
+// ---------------------------------------------------------------------------
+
+/// Where a line edit lands relative to its anchor.
+@derive(Copy, Eq, Show)
+pub enum EditKind {
+    Replace
+    InsertAfter
+    InsertBefore
+}
+
+/// One anchored edit. `anchor` (and `end_anchor` for `Replace`) must be an
+/// exact `format_anchor` string for the current file, so stale coordinates are
+/// refused instead of editing the wrong line.
+@derive(Eq, Show)
+pub struct LineEdit {
+    pub kind: EditKind
+    pub anchor: str
+    pub end_anchor: str
+    pub text: str
+}
+
+/// A validated edit ready to apply, plus the diff an approval UI can show.
+@derive(Eq, Show)
+pub struct EditPlan {
+    pub abs_path: str
+    pub rel_path: str
+    pub old_content: str
+    pub new_content: str
+    pub unified_diff: str
+}
+
+@derive(Eq, Show)
+priv struct EditAction {
+    kind: EditKind
+    line: u64
+    end_line: u64
+    text: str
+}
+
+/// Splits an anchor into `(line, hash, content)`, failing `InvalidAnchor` when
+/// it is not in `line:hash4§content` shape.
+priv fn parse_anchor(anchor: str) -> (u64, str, str) fails { ToolError } {
+    let sep: u64 = try {
+        anchor.find("§")?
+    } catch {
+        std.NotFound {} => fail .InvalidAnchor("anchor is missing the section separator"),
+    }
+    let head: str = anchor[0..sep].clone()
+    let content: str = anchor[sep + "§".len()..anchor.len()].clone()
+    let colon: u64 = try {
+        head.find(":")?
+    } catch {
+        std.NotFound {} => fail .InvalidAnchor("anchor is missing the line:hash prefix"),
+    }
+    let line: u64 = try {
+        std.text.parse_u64(head[0..colon].clone())?
+    } catch {
+        std.Malformed { .. } => fail .InvalidAnchor("anchor line number is not numeric"),
+        std.Overflow { .. } => fail .InvalidAnchor("anchor line number does not fit"),
+    }
+    let hash: str = head[colon + 1..head.len()].clone()
+    (line, hash, content)
+}
+
+/// Confirms the anchor names a live line whose number, hash and exact content
+/// all match, and returns that 1-based line number.
+priv fn validate_anchor(anchor: str, lines: Vec<str>, label: str) -> u64 fails { ToolError } {
+    let (line_num, hash, content) = parse_anchor(anchor)?
+    if line_num == 0 || line_num > lines.len() {
+        fail .InvalidAnchor("$label anchor line is out of range")
+    }
+    let target: str = lines.get_cloned(line_num - 1) ?? ""
+    if line_hash4(target) != hash || target != content {
+        fail .InvalidAnchor("$label anchor is stale")
+    }
+    line_num
+}
+
+/// The zero-based gap an insertion lands in; `Replace` uses it only when the
+/// other edit is an insertion.
+priv fn action_gap(a: EditAction) -> u64 {
+    if a.kind == .InsertBefore {
+        a.line - 1
+    } else {
+        a.line
+    }
+}
+
+/// Whether an insertion sits strictly inside a replaced range (the replaced
+/// lines are deleted, so an interior anchor would be lost).
+priv fn insert_clashes(r: EditAction, ins: EditAction) -> bool {
+    if ins.kind == .InsertBefore {
+        r.line + 1 <= ins.line && ins.line <= r.end_line
+    } else {
+        r.line <= ins.line && ins.line <= r.end_line - 1
+    }
+}
+
+priv fn actions_overlap(a: EditAction, b: EditAction) -> bool {
+    if a.kind == .Replace && b.kind == .Replace {
+        a.line <= b.end_line && b.line <= a.end_line
+    } else if a.kind == .Replace {
+        insert_clashes(a, b)
+    } else if b.kind == .Replace {
+        insert_clashes(b, a)
+    } else {
+        action_gap(a) == action_gap(b)
+    }
+}
+
+priv fn push_text_lines(mut out: Vec<str>, text: str) {
+    for line in move text.lines() {
+        out.push(line)
+    }
+}
+
+/// Validates every anchored edit against the current file, rejects overlaps,
+/// and builds the new content and diff. Disk is untouched: the caller decides
+/// whether to approve with `apply_edit_plan`.
+pub fn plan_edit_file(project_root: str, rel_path: str, edits: Vec<LineEdit>) -> EditPlan
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    let abs: str = resolve_jailed_path(project_root, rel_path)?
+    let old_content: str = read_text_tool(abs)?
+    let orig: Vec<str> = old_content.lines()
+
+    let all: Vec<EditAction> = Vec.new()
+    for e in edits {
+        match e.kind {
+            .Replace => {
+                let s: u64 = validate_anchor(e.anchor, orig, "replace start")?
+                let t: u64 = validate_anchor(e.end_anchor, orig, "replace end")?
+                if t < s {
+                    fail .BadInput("replace end anchor precedes start anchor")
+                }
+                all.push(EditAction { kind: .Replace, line: s, end_line: t, text: e.text.clone() })
+            }
+            .InsertAfter => {
+                let a: u64 = validate_anchor(e.anchor, orig, "insert")?
+                all.push(EditAction { kind: .InsertAfter, line: a, end_line: a, text: e.text.clone() })
+            }
+            .InsertBefore => {
+                let a: u64 = validate_anchor(e.anchor, orig, "insert")?
+                all.push(EditAction { kind: .InsertBefore, line: a, end_line: a, text: e.text.clone() })
+            }
+        }
+    }
+
+    let x: u64 = 0
+    while x < all.len() {
+        let y: u64 = x + 1
+        while y < all.len() {
+            if actions_overlap(all[x], all[y]) {
+                fail .Overlap("anchored edits overlap")
+            }
+            y += 1
+        }
+        x += 1
+    }
+
+    let replaces: Vec<EditAction> = Vec.new()
+    let befores: Vec<EditAction> = Vec.new()
+    let afters: Vec<EditAction> = Vec.new()
+    for a in move all {
+        if a.kind == .Replace {
+            replaces.push(a)
+        } else if a.kind == .InsertAfter {
+            afters.push(a)
+        } else {
+            befores.push(a)
+        }
+    }
+    replaces.sort_by { a, b => a.line.cmp(b.line) }
+    befores.sort_by { a, b => a.line.cmp(b.line) }
+    afters.sort_by { a, b => a.line.cmp(b.line) }
+
+    let out_lines: Vec<str> = Vec.new()
+    let n: u64 = orig.len()
+    let ri: u64 = 0
+    let bi: u64 = 0
+    let ai: u64 = 0
+    let gap: u64 = 0
+    while gap <= n {
+        while ai < afters.len() && afters[ai].line == gap {
+            push_text_lines(mut out_lines, afters[ai].text)
+            ai += 1
+        }
+        while bi < befores.len() && befores[bi].line == gap + 1 {
+            push_text_lines(mut out_lines, befores[bi].text)
+            bi += 1
+        }
+        if gap == n {
+            break
+        }
+        if ri < replaces.len() && replaces[ri].line == gap + 1 {
+            push_text_lines(mut out_lines, replaces[ri].text)
+            gap = replaces[ri].end_line
+            ri += 1
+            continue
+        }
+        out_lines.push(orig.get_cloned(gap) ?? "")
+        gap += 1
+    }
+
+    let had_newline: bool = old_content.ends_with("\n")
+    let new_content: str = std.text.join(out_lines, "\n")
+    if !new_content.is_empty() && had_newline {
+        new_content.push("\n")
+    }
+    let diff: str = unified_diff(rel_path, old_content, new_content)
+    EditPlan {
+        abs_path: abs
+        rel_path: rel_path.clone()
+        old_content
+        new_content
+        unified_diff: diff
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Applying a plan
+// ---------------------------------------------------------------------------
+
+/// Writes an approved plan atomically (temp file plus rename). The plan's
+/// original content is re-checked first so a concurrent change can never be
+/// silently overwritten.
+pub fn apply_edit_plan(plan: EditPlan) needs { std.sys.Fs } fails { ToolError } {
+    let current: str = read_text_tool(plan.abs_path)?
+    if current != plan.old_content {
+        fail .InvalidAnchor("file changed since the edit plan was created")
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(plan.new_content)
+    try {
+        std.sys.Fs.write_atomic(plan.abs_path, bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure(kind, path),
+    }
+}

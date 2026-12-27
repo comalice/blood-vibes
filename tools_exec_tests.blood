@@ -1,0 +1,85 @@
+namespace blood_vibe.tools_exec
+
+test "line anchors use deterministic FNV-1a hashes" {
+    assert line_hash4("") == "9dc5"
+    assert line_hash4("hello") == "2cab"
+    assert line_hash4("π") == "639a"
+    assert format_anchor(2, "hello") == "2:2cab§hello"
+}
+
+test "matches_glob supports star question mark and empty patterns" {
+    assert matches_glob("main.blood", "*.blood")
+    assert matches_glob("main.blood", "m*.blood")
+    assert !matches_glob("main.txt", "*.blood")
+    assert matches_glob("foo1.txt", "foo?.txt")
+    assert !matches_glob("foo10.txt", "foo?.txt")
+    assert matches_glob("anything at all", "")
+    assert matches_glob("", "")
+    assert matches_glob("abc", "a*c")
+    assert matches_glob("ac", "a*c")
+    assert !matches_glob("abbc", "a?d")
+}
+
+test "search_files applies regex glob context anchors and directory exclusions" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-search-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.Fs.make_dir_all(tmp.join("src")?)?
+        std.sys.Fs.make_dir_all(tmp.join("node_modules")?)?
+        std.sys.Fs.make_dir_all(tmp.join(".hidden")?)?
+        std.sys.write_text(tmp.join("src/main.blood")?, "zero\nneedle here\nafter\n")?
+        std.sys.write_text(tmp.join("src/ignored.txt")?, "needle here\n")?
+        std.sys.write_text(tmp.join("node_modules/skip.blood")?, "needle here\n")?
+        std.sys.write_text(tmp.join(".hidden/skip.blood")?, "needle here\n")?
+
+        let output: str = search_files(root, ["."], r"needle\s+here", "*.blood", 1, true)?
+        assert output.contains("main.blood")
+        assert output.contains(format_anchor(1, "zero"))
+        assert output.contains(format_anchor(2, "needle here"))
+        assert output.contains(format_anchor(3, "after"))
+        assert !output.contains("ignored.txt")
+        assert !output.contains("skip.blood")
+    }
+}
+
+test "search_files rejects parent traversal and bad regexes" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-search-errors-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text(tmp.join("main.blood")?, "needle\n")?
+
+        let escaped: Result<str, ExecToolError> = try search_files(root, ["../escape"], "needle", "", 0, false)
+        assert escaped is .Err(.OutsideRoot)
+        let bad_regex: Result<str, ExecToolError> = try search_files(root, ["."], "[", "", 0, false)
+        assert bad_regex is .Err(.BadRegex(_))
+    }
+}
+
+test "run_shell captures output and returns nonzero exit codes" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-shell-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let shell: str = if std.os.target() is .Windows { "cmd.exe" } else { "" }
+
+        let hello: ShellResult = run_shell(root, shell, "echo hello")?
+        assert hello.exit_code == 0i64
+        assert hello.stdout.trim() == "hello"
+        assert hello.stderr.is_empty()
+
+        let failed: ShellResult = run_shell(root, shell, "exit 7")?
+        assert failed.exit_code == 7i64
+    }
+}
+
+test "run_shell rejects a missing project root" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-shell-errors-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let missing: str = tmp.join("missing")?
+        let result: Result<ShellResult, ExecToolError> = try run_shell(missing, "sh", "echo hello")
+        assert result is .Err(.BadInput(_))
+    }
+}
