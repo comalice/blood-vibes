@@ -27,7 +27,7 @@ test "inline icons use the exact Figma svg stroke and path data" {
 
 test "render_shell includes the Figma project context, four tabs, footer, and drawer" {
     let context: str = "<section id=\"project-context\" class=\"project-context-box\"><select id=\"project-selector\"></select></section>"
-    let html: str = render_shell("Blood <Vibe>", "chats", "p-1", context, "<p>Rail</p>", "<p>Center</p>", 7)
+    let html: str = render_shell("Blood <Vibe>", "chats", "p-1", context, "<p>Rail</p>", "<p>Center</p>", 7, "dev", "comalice/blood-vibes")
     assert html.contains("/assets/htmx.min.js")
     assert html.contains("/assets/sse.js")
     assert html.contains("/assets/app.css")
@@ -80,7 +80,7 @@ test "render_shell includes the Figma project context, four tabs, footer, and dr
 }
 
 test "shell scripts synchronize project context and persist the theme" {
-    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0)
+    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "dev", "comalice/blood-vibes")
     assert html.contains("function bvSelectProject(select)")
     assert html.contains("htmx.ajax('GET', '/modals/add-project', '#modal-root')")
     assert html.contains("function bvShowProject(id)")
@@ -134,19 +134,42 @@ test "static_asset_response serves app_css" {
     }
 }
 
+test "static_asset_response serves the standalone bug-report widget" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.write_text("assets/bug-report.js", "(function(){})();\n")?
+        let response: http.Response = static_asset_response("bug-report.js")
+        assert response.status == 200u16
+        assert response.content_type == "application/javascript; charset=utf-8"
+        assert response.body == http.Body.Text("(function(){})();\n")
+    }
+}
+
+test "render_shell exposes the build environment and bug-report widget" {
+    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "prod", "comalice/blood-vibes")
+    assert html.contains("<meta name=\"bv-env\" content=\"prod\">")
+    assert html.contains("<meta name=\"bv-version\" content=\"0.1.0\">")
+    assert html.contains("<meta name=\"bv-repo\" content=\"comalice/blood-vibes\">")
+    assert html.contains("/assets/bug-report.js")
+    assert html.contains("data-endpoint=\"/api/bug-report\"")
+    assert html.contains("data-repo=\"comalice/blood-vibes\"")
+    assert html.contains("data-env=\"prod\"")
+    assert html.contains("data-version=\"0.1.0\"")
+}
+
 test "health and response helpers use exact content types" {
-    assert render_health_json() == "{\"ok\":true,\"app\":\"blood-vibe\"}"
+    assert render_health_json("dev") == "{\"ok\":true,\"app\":\"blood-vibe\",\"version\":\"0.1.0\",\"env\":\"dev\"}"
     let html: http.Response = html_response(201, "<p>ok</p>")
     assert html.status == 201u16
     assert html.content_type == "text/html; charset=utf-8"
     assert html.body == http.Body.Text("<p>ok</p>")
-    let json: http.Response = json_response(200, render_health_json())
+    let json: http.Response = json_response(200, render_health_json("prod"))
     assert json.content_type == "application/json; charset=utf-8"
-    assert json.body == http.Body.Text("{\"ok\":true,\"app\":\"blood-vibe\"}")
+    assert json.body == http.Body.Text("{\"ok\":true,\"app\":\"blood-vibe\",\"version\":\"0.1.0\",\"env\":\"prod\"}")
 }
 
 test "shell scripts keep filters, copy, and top-bar tab sync robust" {
-    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0)
+    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "dev", "comalice/blood-vibes")
     assert html.contains("var wrap = btn.closest('.md-code-wrap')")
     assert html.contains("document.execCommand('copy')")
     assert html.contains("input.closest('.drawer-section') || input.closest('.rail-section') || document")

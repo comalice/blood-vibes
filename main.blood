@@ -11,6 +11,9 @@ pub fn main() -> u8 {
             parsed_port.to_u16()
         }
         let db_path: str = std.sys.Env.var("BLOOD_VIBE_DB") ?? "blood-vibe.db"
+        let build_env: str = blood_vibe.app_build_env()
+        let github_repo: str = blood_vibe.app_github_repo()
+        let github_token: str = std.sys.Env.var("BLOOD_VIBE_GITHUB_TOKEN") ?? ""
 
         try {
             provide {
@@ -18,7 +21,7 @@ pub fn main() -> u8 {
             http.DnsLookup,
             http.Client.Live,
             sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}),
-            blood_vibe.server.App,
+            blood_vibe.server.AppConfigured(build_env, github_repo, github_token),
         } {
             try {
                 blood_vibe.store.init_schema()?

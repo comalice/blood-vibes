@@ -72,6 +72,7 @@ test "GET health returns the JSON health document" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -81,7 +82,7 @@ test "GET health returns the JSON health document" {
         let response: http.Response = http.call(.Get, "/health")
         assert response.status == 200u16
         assert response.content_type == "application/json; charset=utf-8"
-        assert response_text(response) == blood_vibe.render_health_json()
+        assert response_text(response) == blood_vibe.render_health_json("dev")
     }
 }
 
@@ -89,6 +90,7 @@ test "GET root renders the full application shell" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -129,6 +131,7 @@ test "POST projects parses the form and persists a generated project" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -157,6 +160,7 @@ test "POST providers parses the form and persists the provider" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -184,6 +188,7 @@ test "POST sessions new inherits project and provider defaults" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -213,6 +218,7 @@ test "GET rail projects returns the updated project fragment" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -231,6 +237,7 @@ test "project archive and delete replace rail, project context, and center stage
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -262,6 +269,7 @@ test "GET rail chats filters sessions by project" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -283,6 +291,7 @@ test "GET alerts ticks schedules and returns the alerts drawer" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -312,6 +321,7 @@ test "POST alerts read-all appends an OOB zero badge" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -344,6 +354,7 @@ test "POST chat without a provider stores a helpful assistant reply" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -372,6 +383,7 @@ test "Settings models tab registers models, assigns roles, and switches session 
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -427,6 +439,7 @@ test "GET sessions move-project returns the reparent modal" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -447,6 +460,7 @@ test "POST sessions move-project reparents a chat into an existing project" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -473,6 +487,7 @@ test "POST sessions move-project creates a project for the chat" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -502,6 +517,7 @@ test "POST sessions chat stores a single model turn" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -537,6 +553,7 @@ test "POST sessions chat replays tool results and stores the final answer" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -589,6 +606,7 @@ test "POST settings general saves the trimmed directory and pre-fills Add Projec
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -622,6 +640,7 @@ test "POST skills creates, toggles, and deletes a scoped skill" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -691,6 +710,7 @@ test "POST sessions chat keeps the cached system prefix stable and sends session
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -819,6 +839,7 @@ test "GET drawer job reads the real log contents and offers Stop job" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -851,6 +872,7 @@ test "POST jobs cancel stops the job and removes the auto-refresh controls" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -880,6 +902,7 @@ test "POST workflows launch binds the task and session into the run context" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -913,6 +936,7 @@ test "POST approvals approve resumes the agent when the last approval clears" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -993,6 +1017,7 @@ test "POST approvals reject from the inbox refreshes the drawer, chat, and badge
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -1032,6 +1057,7 @@ test "GET drawer file honors encoded paths and the start query" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -1070,6 +1096,7 @@ test "POST sessions rename returns a saved modal plus rail and center-stage OOB"
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -1101,6 +1128,7 @@ test "POST sessions autotitle appends the rail OOB fragment and visible no-model
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -1130,6 +1158,7 @@ test "POST sessions autotitle records visible feedback when the LLM fails" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -1159,6 +1188,7 @@ test "POST sessions delete replaces the rail and the open center stage" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -1197,6 +1227,7 @@ test "POST sessions archive replaces the rail and falls back to the project or G
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -1238,6 +1269,7 @@ test "POST projects wires model_ref into the default provider and model" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -1263,6 +1295,7 @@ test "GET rail runs shows workspace activity when no project is selected" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -1285,6 +1318,7 @@ test "GET root marks the active chat row server-side" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
+        std.sys.Env.Test,
         std.sys.Clock.Fixed,
         sql.sqlite.Memory,
         http.Client.Stub(.empty()),
@@ -1297,5 +1331,66 @@ test "GET root marks the active chat row server-side" {
         let body: str = response_text(response)
         assert response.status == 200u16
         assert body.contains("rail-chat-row is-active")
+    }
+}
+
+test "POST api bug-report falls back to a pre-filled GitHub URL and sanitizes secrets" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let response: http.Response = http.call(
+            .Post,
+            "/api/bug-report",
+            "Content-Type: application/json",
+            "{\"title\":\"Broken\",\"description\":\"Token sk-secret leaked\",\"diagnostics\":\"env=dev\",\"auto_reported\":false}",
+        )
+        assert response.status == 200u16
+        let body: str = response_text(response)
+        assert body.contains("\"mode\":\"fallback\"")
+        assert body.contains("fallback_url")
+        assert body.contains("github.com/comalice/blood-vibes/issues/new")
+        assert !body.contains("sk-secret")
+        assert body.contains("REDACTED")
+    }
+}
+
+test "POST api bug-report creates a GitHub issue when a token is configured" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    matcher: http.StubMatch.Prefix { prefix: "/repos/comalice/blood-vibes/issues" },
+                    reply: http.StubReply.Ok {
+                        status: 201u16,
+                        body: std.bytes.of_str("{\"html_url\":\"https://github.com/comalice/blood-vibes/issues/42\"}"),
+                    },
+                },
+            ],
+        }),
+        AppConfigured("prod", "comalice/blood-vibes", "ghp_testtoken"),
+    } {
+        blood_vibe.store.init_schema()?
+        let response: http.Response = http.call(
+            .Post,
+            "/api/bug-report",
+            "Content-Type: application/json",
+            "{\"title\":\"Broken\",\"description\":\"Something failed\",\"auto_reported\":true}",
+        )
+        assert response.status == 200u16
+        let body: str = response_text(response)
+        assert body.contains("\"mode\":\"github\"")
+        assert body.contains("issues/42")
     }
 }

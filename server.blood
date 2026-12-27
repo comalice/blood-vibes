@@ -70,6 +70,7 @@ priv const INSTALL_STARTER_SKILL: u32 = 61u32
 priv const WORKSPACE_FILES: u32 = 62u32
 priv const WORKSPACE_RUNS: u32 = 63u32
 priv const WORKSPACE_MEMORY: u32 = 64u32
+priv const BUG_REPORT: u32 = 65u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
@@ -847,7 +848,186 @@ priv fn cancel_job(job_id: str, now_ms: i64) -> http.Response
     job_drawer(job_id)?
 }
 
-priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
+// ---------------------------------------------------------------------------
+// Bug reports
+// ---------------------------------------------------------------------------
+
+/// JSON body accepted by `POST /api/bug-report`.
+@derive(std.Json)
+pub struct BugReportRequest {
+    title: str = ""
+    description: str = ""
+    diagnostics: str = ""
+    screenshot_data_url: str = ""
+    video_size_bytes: u64 = 0u64
+    auto_reported: bool = false
+}
+
+@derive(std.Json)
+priv struct GitHubIssueRequest {
+    title: str
+    body: str
+    labels: Vec<str>
+}
+
+@derive(std.Json)
+priv struct GitHubIssueResponse {
+    html_url: str = ""
+}
+
+/// JSON body returned by `POST /api/bug-report`.
+@derive(std.Json)
+pub struct BugReportResponse {
+    ok: bool
+    mode: str
+    @std.Json(omit_empty: true)
+    issue_url: str = ""
+    @std.Json(omit_empty: true)
+    fallback_url: str = ""
+}
+
+priv fn is_secret_token(token: str) -> bool {
+    token.contains("sk-")
+        || token.contains("ghp_")
+        || token.contains("github_pat_")
+        || token.contains("AIza")
+        || token.contains("api_key=")
+        || token.contains("apikey=")
+}
+
+/// Defense-in-depth redaction applied to every field before it is formatted or
+/// forwarded. Mirrors the browser-side sanitizer for tokens and API keys.
+pub fn sanitize_report_text(input: str) -> str {
+    let tokens: Vec<str> = input.split(" ")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token: str = tokens[i]
+        if is_secret_token(token) {
+            out.push("[REDACTED]")
+        } else {
+            out.push(token.clone())
+        }
+        i += 1
+    }
+    std.text.join(out, " ")
+}
+
+/// Formats the GitHub issue body from a sanitized report.
+pub fn bug_report_markdown(
+    description: str,
+    diagnostics: str,
+    has_screenshot: bool,
+    video_size_bytes: u64,
+    auto_reported: bool,
+) -> str {
+    let parts: Vec<str> = []
+    parts.push("### Description\n\n")
+    parts.push(description.clone())
+    if has_screenshot {
+        parts.push("\n\n### Screenshot\n\nA screenshot was captured in the reporter's browser and is not uploaded by this server.")
+    }
+    if video_size_bytes > 0u64 {
+        parts.push("\n\n### Screen recording\n\nA screen recording was captured in the reporter's browser and is not uploaded by this server.")
+    }
+    if !diagnostics.is_empty() {
+        parts.push("\n\n### Diagnostics\n\n```\n")
+        parts.push(diagnostics.clone())
+        parts.push("\n```")
+    }
+    parts.push("\n\n---\n\n")
+    if auto_reported {
+        parts.push("_Automatically reported from a production build._\n")
+    } else {
+        parts.push("_Reported from the in-app bug reporter._\n")
+    }
+    std.text.join(parts, "")
+}
+
+/// Builds the one-click GitHub `issues/new` URL used when no token is set.
+pub fn github_new_issue_url(repo: str, title: str, body: str) -> str {
+    let url: str = "https://github.com/${repo}/issues/new"
+    std.url.push_query(mut url, "title", title, .Percent)
+    std.url.push_query(mut url, "body", body, .Percent)
+    url
+}
+
+priv fn create_github_issue(
+    repo: str,
+    token: str,
+    title: str,
+    body: str,
+    labels: Vec<str>,
+) -> str needs { http.Client } fails { http.ClientError } {
+    let url: str = "https://api.github.com/repos/${repo}/issues"
+    let payload: str = std.json.encode<GitHubIssueRequest>(GitHubIssueRequest {
+        title: title.clone(),
+        body: body.clone(),
+        labels: labels.clone(),
+    })
+    let options: http.RequestOptions = http.RequestOptions {
+        bearer: .Some(token.clone()),
+        headers: [("Accept", "application/vnd.github+json"), ("User-Agent", "blood-vibe")],
+    }
+    let response: http.ClientResponse = http.Client.post(url, http.ClientBody.Json { data: payload }, options)?
+    let parsed: GitHubIssueResponse = response.json()?
+    parsed.html_url
+}
+
+priv fn bug_report(req: http.Request, repo: str, token: str) -> http.Response needs { http.Client } {
+    let raw: str = try { std.bytes.to_str(req.body_bytes())? } catch {
+        _ => return blood_vibe.json_response(400u16, "{\"ok\":false,\"error\":\"invalid body\"}"),
+    }
+    let parsed: BugReportRequest = try { std.json.decode<BugReportRequest>(raw)? } catch {
+        _ => return blood_vibe.json_response(400u16, "{\"ok\":false,\"error\":\"invalid json\"}"),
+    }
+    let title: str = sanitize_report_text(parsed.title.trim().clone())
+    let description: str = sanitize_report_text(parsed.description.trim().clone())
+    let diagnostics: str = sanitize_report_text(parsed.diagnostics.trim().clone())
+    let issue_title: str = if title.is_empty() { "[Bug] Untitled report".clone() } else { title.clone() }
+    let body: str = bug_report_markdown(
+        description.clone(),
+        diagnostics.clone(),
+        !parsed.screenshot_data_url.is_empty(),
+        parsed.video_size_bytes,
+        parsed.auto_reported,
+    )
+    if token.trim().is_empty() {
+        let fallback: str = github_new_issue_url(repo.clone(), issue_title.clone(), body.clone())
+        return blood_vibe.json_response(200u16, std.json.encode<BugReportResponse>(BugReportResponse {
+            ok: true,
+            mode: "fallback",
+            fallback_url: fallback,
+        }))
+    }
+    let labels: Vec<str> = ["bug"]
+    if parsed.auto_reported {
+        labels.push("auto-reported")
+    }
+    let created: str = create_github_issue(repo.clone(), token.trim().clone(), issue_title.clone(), body.clone(), labels) ?? ""
+    if created.is_empty() {
+        let fallback: str = github_new_issue_url(repo.clone(), issue_title.clone(), body.clone())
+        return blood_vibe.json_response(200u16, std.json.encode<BugReportResponse>(BugReportResponse {
+            ok: true,
+            mode: "fallback",
+            fallback_url: fallback,
+        }))
+    }
+    blood_vibe.json_response(200u16, std.json.encode<BugReportResponse>(BugReportResponse {
+        ok: true,
+        mode: "github",
+        issue_url: created,
+    }))
+}
+
+priv fn route(
+    mut req: http.Request,
+    now_ns: i64,
+    now_ms: i64,
+    build_env: str,
+    github_repo: str,
+    github_token: str,
+) -> http.Response
     needs { sql.Db, std.sys.Fs, std.sys.Process, http.Client }
     fails { sql.Error, blood_vibe.runs.RunsError, blood_vibe.llm.LlmError, std.Malformed }
 {
@@ -855,8 +1035,9 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         return response
     }
     match req.route_id() {
-        HEALTH => blood_vibe.json_response(200u16, blood_vibe.render_health_json()),
+        HEALTH => blood_vibe.json_response(200u16, blood_vibe.render_health_json(build_env)),
         ASSET => blood_vibe.static_asset_response(req.param(0u64) ?? ""),
+        BUG_REPORT => bug_report(req, github_repo, github_token),
         SHELL => {
             let active_sessions: Vec<blood_vibe.store.Session> = blood_vibe.store.list_active_sessions()?
             let project_id: str = if active_sessions.is_empty() { "" } else { active_sessions[0].project_id.clone() }
@@ -874,6 +1055,8 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
                 blood_vibe.ui.render_rail_chats_with_active(project_id, false, active_session_id)?,
                 center_html,
                 blood_vibe.store.count_unread_alerts()?,
+                build_env,
+                github_repo,
             ))
         }
         RAIL_PROJECTS => ok_html(blood_vibe.ui.render_rail_projects()?),
@@ -1377,8 +1560,7 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
 
 /// The complete live application.  Provide this layer together with the store,
 /// host services and an HTTP client; tests can substitute in-memory layers.
-pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/health", HEALTH)?
         b.add(http.Method.Get, "/assets/{file}", ASSET)?
         b.add(http.Method.Get, "/", SHELL)?
@@ -1444,13 +1626,41 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
         b.add(http.Method.Post, "/sessions/{id}/stop", STOP_SESSION)?
         b.add(http.Method.Post, "/chat", GENERAL_CHAT)?
         b.add(http.Method.Post, "/chat/stop", STOP_GENERAL_CHAT)?
+        b.add(http.Method.Post, "/api/bug-report", BUG_REPORT)?
+}
+
+/// Configured live application layer (receives env-derived build metadata once
+/// at startup so HTTP worker threads never touch non-shareable `std.sys.Env`).
+pub layer AppConfigured(build_env: str, github_repo: str, github_token: str): http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let now_ns: i64 = std.time.wall_ns()
         let now_ms: i64 = now_ns / 1_000_000i64
         try {
-            route(mut req, now_ns, now_ms)?
+            route(mut req, now_ns, now_ms, build_env.clone(), github_repo.clone(), github_token.clone())?
+        } catch {
+            _ => blood_vibe.html_response(
+                500u16,
+                "<section id=\"center-stage\" class=\"center-stage\"><p class=\"empty-state\">Internal Server Error</p></section>",
+            ),
+        }
+    }
+}
+
+/// Default dev application layer for tests.
+pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let now_ns: i64 = std.time.wall_ns()
+        let now_ms: i64 = now_ns / 1_000_000i64
+        try {
+            route(mut req, now_ns, now_ms, "dev", blood_vibe.DEFAULT_GITHUB_REPO, "")?
         } catch {
             _ => blood_vibe.html_response(
                 500u16,

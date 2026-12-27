@@ -1,5 +1,32 @@
 namespace blood_vibe
 
+/// Product name reported by `/health` and the shell.
+pub const APP_NAME: str = "blood-vibe"
+
+/// Application version reported by `/health`, the shell, and bug reports.
+pub const APP_VERSION: str = "0.1.0"
+
+/// GitHub repository that receives bug reports unless overridden by
+/// `BLOOD_VIBE_GITHUB_REPO`.
+pub const DEFAULT_GITHUB_REPO: str = "comalice/blood-vibes"
+
+/// Classifies the running build. `BLOOD_VIBE_ENV` of `prod` or `production`
+/// selects `"prod"`; anything else (including unset) selects `"dev"`.
+pub fn app_build_env() -> str needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("BLOOD_VIBE_ENV") ?? ""
+    if raw.trim() == "prod" || raw.trim() == "production" {
+        "prod"
+    } else {
+        "dev"
+    }
+}
+
+/// Repository that receives bug reports, defaulting to [[DEFAULT_GITHUB_REPO]].
+pub fn app_github_repo() -> str needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("BLOOD_VIBE_GITHUB_REPO") ?? ""
+    if raw.trim().is_empty() { DEFAULT_GITHUB_REPO.clone() } else { raw.trim().clone() }
+}
+
 /// Escapes text for an HTML text or quoted-attribute context.
 pub fn escape_html(s: str) -> str {
     s.replace("&", "&amp;")
@@ -112,9 +139,13 @@ pub fn render_shell(
     rail_html: str,
     center_html: str,
     unread_alerts: i64,
+    env: str,
+    repo: str,
 ) -> str {
     let safe_title: str = escape_html(title)
     let safe_project_id: str = escape_html(project_id)
+    let safe_env: str = escape_html(env)
+    let safe_repo: str = escape_html(repo)
     let chats_tab: str = rail_tab(active_tab, "chats", "chat", "Chats", "/rail/chats", project_id)
     let files_tab: str = rail_tab(active_tab, "files", "file", "Files", "/workspace/files", project_id)
     let runs_tab: str = rail_tab(active_tab, "runs", "runs", "Runs", "/workspace/runs", project_id)
@@ -136,10 +167,14 @@ pub fn render_shell(
         <meta name="color-scheme" content="dark light">
         <title>${safe_title}</title>
         <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23baa4ff'/%3E%3Cpath d='M8 9l4 4-4 4m7 0h5' fill='none' stroke='%23211738' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+        <meta name="bv-env" content="${safe_env}">
+        <meta name="bv-version" content="${APP_VERSION}">
+        <meta name="bv-repo" content="${safe_repo}">
         <link rel="stylesheet" href="/assets/app.css">
         <script defer src="/assets/htmx.min.js"></script>
         <script defer src="/assets/sse.js"></script>
         <script defer src="/assets/marked.min.js"></script>
+        <script defer src="/assets/bug-report.js" data-endpoint="/api/bug-report" data-repo="${safe_repo}" data-env="${safe_env}" data-version="${APP_VERSION}"></script>
     </head>
     <body>
         <div id="app-shell" class="app-shell" data-theme="dark" data-project-id="${safe_project_id}">
@@ -774,13 +809,13 @@ pub fn render_shell(
     """
 }
 
-pub fn render_health_json() -> str {
-    "{\"ok\":true,\"app\":\"blood-vibe\"}"
+pub fn render_health_json(env: str) -> str {
+    "{\"ok\":true,\"app\":\"${APP_NAME}\",\"version\":\"${APP_VERSION}\",\"env\":\"${escape_html(env)}\"}"
 }
 
 /// Serves an exact allowlisted asset name; request paths never reach the filesystem.
 pub fn static_asset_response(path: str) -> http.Response needs { std.sys.Fs } {
-    let content_type: str = if path == "htmx.min.js" || path == "sse.js" || path == "marked.min.js" {
+    let content_type: str = if path == "htmx.min.js" || path == "sse.js" || path == "marked.min.js" || path == "bug-report.js" {
         "application/javascript; charset=utf-8"
     } else if path == "app.css" {
         "text/css; charset=utf-8"
