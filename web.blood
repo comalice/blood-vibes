@@ -142,37 +142,32 @@ pub fn render_shell(
     </head>
     <body>
         <div id="app-shell" class="app-shell" data-theme="dark" data-project-id="${safe_project_id}">
-            <aside class="left-rail" aria-label="Workspace navigation">
-                <div class="rail-header">
+            <header class="app-menubar" aria-label="Workspace menu bar">
+                <div class="menubar-left">
                     <a class="brand" href="/" aria-label="blood-vibe home">
                         <span class="brand-mark" aria-hidden="true">${terminal_icon}</span>
                         <span class="brand-copy">blood-vibe</span>
                     </a>
                     <button type="button" class="icon-button rail-toggle" title="Hide sidebar" aria-label="Hide sidebar" onclick="bvToggleRail()">${panel_icon}<span class="button-label">Hide</span></button>
                 </div>
-                ${project_context_html}
-                <nav class="rail-tabs" aria-label="Workspace sections">
+                <nav class="rail-tabs menubar-nav" aria-label="Workspace sections">
                     ${chats_tab}
                     ${files_tab}
                     ${runs_tab}
                     ${memory_tab}
                 </nav>
+                <div class="menubar-right">
+                    <button type="button" class="menubar-button" aria-label="Workspace alerts" hx-get="/alerts" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
+                        ${bell_icon}<span class="alerts-text">Alerts</span><span id="alerts-badge" class="${alert_class}" aria-label="${unread_alerts} unread alerts">${unread_alerts}</span>
+                    </button>
+                    <button id="theme-toggle" type="button" class="menubar-button theme-toggle" title="Light Mode" aria-label="Light Mode" onclick="bvToggleTheme()">${sun_icon}<span class="button-label" id="theme-toggle-label">Light Mode</span></button>
+                    <button type="button" class="menubar-button" title="Workspace settings" aria-label="Workspace settings" hx-get="/settings" hx-target="#modal-root">${settings_icon}<span class="button-label">Settings</span></button>
+                </div>
+            </header>
+
+            <aside class="left-rail" aria-label="Project and chats">
+                ${project_context_html}
                 <div id="rail-content" class="rail-content">${rail_html}</div>
-                <footer class="rail-footer">
-                    <div class="workspace-status-row">
-                        <span class="eyebrow workspace-status"><span class="workspace-status-dot"></span>WORKSPACE</span>
-                    </div>
-                    <div class="rail-footer-grid">
-                        <button type="button" class="rail-footer-button" aria-label="Workspace alerts" hx-get="/alerts" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
-                            ${bell_icon}<span class="alerts-text">Alerts</span><span id="alerts-badge" class="${alert_class}" aria-label="${unread_alerts} unread alerts">${unread_alerts}</span>
-                        </button>
-                        <button type="button" class="rail-footer-button" aria-label="All workspace runs" hx-get="/workflows" hx-target="#center-stage" hx-swap="innerHTML" onclick="bvActivateRailTab('runs')">
-                            ${runs_icon}<span class="alerts-text">All Runs</span>
-                        </button>
-                        <button id="theme-toggle" type="button" class="rail-footer-button theme-toggle" title="Light Mode" aria-label="Light Mode" onclick="bvToggleTheme()">${sun_icon}<span class="button-label" id="theme-toggle-label">Light Mode</span></button>
-                        <button type="button" class="rail-footer-button" title="Workspace settings" aria-label="Workspace settings" hx-get="/settings" hx-target="#modal-root">${settings_icon}<span class="button-label">Settings</span></button>
-                    </div>
-                </footer>
             </aside>
 
             <button type="button" class="mobile-rail-scrim" aria-label="Dismiss sidebar" onclick="document.getElementById('app-shell').classList.remove('mobile-rail-open')"></button>
