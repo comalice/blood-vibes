@@ -1,0 +1,631 @@
+/// Live HTTP wiring for the blood-vibe HTMX application.
+///
+/// The low-level `http.App` service owns route registration and dispatch.  The
+/// helpers below keep persistence and agent orchestration out of the route
+/// table while returning the same HTML fragments rendered by `ui.blood`.
+namespace blood_vibe.server;
+
+priv const HEALTH: u32 = 0u32
+priv const ASSET: u32 = 1u32
+priv const SHELL: u32 = 2u32
+priv const RAIL_PROJECTS: u32 = 3u32
+priv const RAIL_CHATS: u32 = 4u32
+priv const RAIL_FILES: u32 = 5u32
+priv const RAIL_RUNS: u32 = 6u32
+priv const RAIL_MEMORY: u32 = 7u32
+priv const ADD_PROJECT_MODAL: u32 = 8u32
+priv const CREATE_PROJECT: u32 = 9u32
+priv const SETTINGS: u32 = 10u32
+priv const CREATE_PROVIDER: u32 = 11u32
+priv const NEW_SESSION: u32 = 12u32
+priv const GET_SESSION: u32 = 13u32
+priv const SESSION_TOGGLES: u32 = 14u32
+priv const SESSION_CHAT: u32 = 15u32
+priv const APPROVE: u32 = 16u32
+priv const REJECT: u32 = 17u32
+priv const FILE_DRAWER: u32 = 18u32
+priv const ALERTS: u32 = 19u32
+priv const READ_ALERTS: u32 = 20u32
+priv const WORKFLOWS: u32 = 21u32
+priv const LAUNCH_WORKFLOW: u32 = 22u32
+priv const WORKFLOW_DRAWER: u32 = 23u32
+priv const WORKFLOW_STEP: u32 = 24u32
+priv const WORKFLOW_EVENT: u32 = 25u32
+priv const MEMORY_DRAWER: u32 = 26u32
+priv const JOB_DRAWER: u32 = 27u32
+priv const WORKFLOW_APPROVE: u32 = 28u32
+priv const WORKFLOW_REJECT: u32 = 29u32
+priv const WORKFLOW_CANCEL: u32 = 30u32
+priv const ATTACH_FILE: u32 = 31u32
+priv const STOP_SESSION: u32 = 32u32
+priv const GENERAL_CHAT: u32 = 33u32
+priv const STOP_GENERAL_CHAT: u32 = 34u32
+
+@derive(std.Json)
+priv struct StoredToolCall {
+    id: str
+    name: str
+    arguments_json: str
+}
+
+priv fn ok_html(body: str) -> http.Response {
+    blood_vibe.html_response(200u16, body)
+}
+
+priv fn new_id(prefix: str, now_ns: i64) -> str {
+    "${prefix}-${now_ns}-${std.sync.next_unique_id()}"
+}
+
+priv fn request_form(req: http.Request) -> Map<str, str> fails { std.Malformed } {
+    blood_vibe.ui.parse_form_body(std.bytes.to_str(req.body_bytes())?)
+}
+
+priv fn request_query(req: http.Request) -> Map<str, str> fails { std.Malformed } {
+    blood_vibe.ui.parse_query_params(std.bytes.to_str(req.query())?)
+}
+
+priv fn form_value(form: Map<str, str>, key: str) -> str {
+    form.lookup(key.clone()) ?? ""
+}
+
+priv fn form_flag(form: Map<str, str>, key: str) -> bool {
+    let value: str = form_value(form, key)
+    value != "" && value != "0" && value != "off" && value != "false"
+}
+
+priv fn record_message(
+    id: str,
+    session_id: str,
+    role: str,
+    content: str,
+    tool_calls_json: str,
+    tool_call_id: str,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let message: blood_vibe.store.Message = blood_vibe.store.Message {
+        id: id.clone(),
+        session_id: session_id.clone(),
+        role: role.clone(),
+        content: content.clone(),
+        tool_calls_json: tool_calls_json.clone(),
+        tool_call_id: tool_call_id.clone(),
+        created_at: now_ms,
+    }
+    let _ = blood_vibe.store.create_message(message)?
+}
+
+priv fn encode_tool_calls(calls: Vec<blood_vibe.llm.ToolCall>) -> str {
+    let stored: Vec<StoredToolCall> = []
+    for call in calls {
+        stored.push(StoredToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments_json: call.arguments_json.clone(),
+        })
+    }
+    std.json.encode<Vec<StoredToolCall>>(stored)
+}
+
+priv fn session_response(session_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    ok_html(blood_vibe.ui.render_session_stage(session_id)?)
+}
+
+priv fn provider_for_session(session: blood_vibe.store.Session) -> Option<blood_vibe.store.Provider>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    if !session.provider_id.is_empty() {
+        let configured: Option<blood_vibe.store.Provider> = blood_vibe.store.get_provider(session.provider_id.clone())?
+        if configured is .Some(provider) && !provider.base_url.is_empty() {
+            return .Some(provider.clone())
+        }
+    }
+    let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
+    for provider in providers {
+        if !provider.base_url.is_empty() {
+            return .Some(provider.clone())
+        }
+    }
+    .None
+}
+
+priv fn chat(
+    req: http.Request,
+    session_id: str,
+    now_ns: i64,
+    now_ms: i64,
+) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Process, http.Client }
+    fails { sql.Error, blood_vibe.llm.LlmError, std.Malformed }
+{
+    let form: Map<str, str> = request_form(req)?
+    let prompt: str = form_value(form, "prompt")
+    let found: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id.clone())?
+    let .Some(session) = found else {
+        return http.Response.status(404u16)
+    }
+
+    record_message(
+        new_id("message-user", now_ns),
+        session.id.clone(),
+        "user",
+        prompt,
+        "",
+        "",
+        now_ms,
+    )?
+    let _ = blood_vibe.store.touch_session(session.id.clone(), now_ms)?
+
+    let provider: Option<blood_vibe.store.Provider> = provider_for_session(session.clone())?
+    let .Some(provider) = provider else {
+        record_message(
+            new_id("message-assistant", now_ns + 1),
+            session.id.clone(),
+            "assistant",
+            "No LLM provider is configured. Add an OpenRouter or Ollama provider in Settings, then send your message again.",
+            "",
+            "",
+            now_ms + 1,
+        )?
+        return session_response(session.id.clone())?
+    }
+
+    let model: str = if session.model.is_empty() {
+        provider.default_model.clone()
+    } else {
+        session.model.clone()
+    }
+    let messages: Vec<blood_vibe.llm.ChatMsg> = blood_vibe.agent.build_session_messages(
+        session.id.clone(),
+        "You are blood-vibe, a careful coding agent. Use the available tools when they help answer the user.",
+    )?
+    let response: blood_vibe.llm.ChatResponse = blood_vibe.llm.chat_complete(
+        provider.base_url.clone(),
+        provider.api_key.clone(),
+        model,
+        messages,
+        blood_vibe.llm.default_tool_specs(),
+    )?
+
+    record_message(
+        new_id("message-assistant", now_ns + 1),
+        session.id.clone(),
+        "assistant",
+        response.content.clone(),
+        encode_tool_calls(response.tool_calls.clone()),
+        "",
+        now_ms + 1,
+    )?
+
+    let project: Option<blood_vibe.store.Project> = if session.project_id.is_empty() {
+        .None
+    } else {
+        blood_vibe.store.get_project(session.project_id.clone())?
+    }
+    for call in response.tool_calls.clone() {
+        let outcome: blood_vibe.agent.ToolOutcome = blood_vibe.agent.dispatch_tool(
+            project.clone(),
+            session.clone(),
+            call.clone(),
+            now_ms,
+            new_id("approval-${call.id}", now_ns),
+        )
+        match outcome {
+            .Completed(content) => {
+                record_message(
+                    new_id("message-tool-${call.id}", now_ns),
+                    session.id.clone(),
+                    "tool",
+                    content,
+                    "",
+                    call.id.clone(),
+                    now_ms,
+                )?
+            }
+            .Failed(content) => {
+                record_message(
+                    new_id("message-tool-${call.id}", now_ns),
+                    session.id.clone(),
+                    "tool",
+                    "Tool failed: ${content}",
+                    "",
+                    call.id.clone(),
+                    now_ms,
+                )?
+            }
+            .AwaitingApproval(_) => (),
+        }
+    }
+    let _ = blood_vibe.store.touch_session(session.id.clone(), now_ms)?
+    session_response(session.id.clone())?
+}
+
+priv fn resolve_approval(
+    req: http.Request,
+    approval_id: str,
+    approve: bool,
+    now_ms: i64,
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+    let found: Option<blood_vibe.store.PendingApproval> = blood_vibe.store.get_pending_approval(approval_id.clone())?
+    let session_id: str = match found {
+        .Some(approval) => approval.session_id.clone(),
+        .None => "".clone(),
+    }
+    let _ = blood_vibe.agent.resolve_approval(approval_id, approve, now_ms)
+    let target: str = req.header("hx-target") ?? ""
+    if target == "drawer-content" || session_id.is_empty() {
+        ok_html(blood_vibe.ui.render_alerts_drawer()?)
+    } else {
+        session_response(session_id)?
+    }
+}
+
+priv fn update_session_toggles(req: http.Request, session_id: str) -> http.Response
+    needs { sql.Db }
+    fails { sql.Error, std.Malformed }
+{
+    let form: Map<str, str> = request_form(req)?
+    let found: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id.clone())?
+    let .Some(session) = found else {
+        return http.Response.status(404u16)
+    }
+    let edits: i64 = if form.contains("auto_approve_edits".clone()) {
+        if form_flag(form, "auto_approve_edits") { 1i64 } else { 0i64 }
+    } else {
+        session.auto_approve_edits
+    }
+    let shell: i64 = if form.contains("auto_approve_shell".clone()) {
+        if form_flag(form, "auto_approve_shell") { 1i64 } else { 0i64 }
+    } else {
+        session.auto_approve_shell
+    }
+    let _ = blood_vibe.store.set_session_auto_approve(session.id.clone(), edits, shell)?
+
+    let updated: blood_vibe.store.Session = session.clone()
+    updated.auto_approve_edits = edits
+    updated.auto_approve_shell = shell
+    if form.contains("provider_id".clone()) {
+        updated.provider_id = form_value(form, "provider_id")
+    }
+    if form.contains("model".clone()) {
+        updated.model = form_value(form, "model")
+    }
+    let _ = blood_vibe.store.update_session(updated)?
+    session_response(session.id.clone())?
+}
+
+priv fn launch_workflow(req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
+    needs { sql.Db, std.sys.Fs }
+    fails { sql.Error, blood_vibe.runs.RunsError, std.Malformed }
+{
+    let form: Map<str, str> = request_form(req)?
+    let project_id: str = form_value(form, "project_id")
+    let session_id: str = form_value(form, "session_id")
+    let project: Option<blood_vibe.store.Project> = if project_id.is_empty() {
+        .None
+    } else {
+        blood_vibe.store.get_project(project_id.clone())?
+    }
+    let project_root: str = match project {
+        .Some(p) => p.root_path.clone(),
+        .None => "".clone(),
+    }
+    let requested: str = form_value(form, "workflow_id")
+    let workflow_id: str = if requested.is_empty() { "diagnose-implement-review".clone() } else { requested }
+    let workflows: Vec<blood_vibe.runs.WorkflowDef> = blood_vibe.runs.load_workflows(project_root, "")
+    let definition_json: str = ""
+    let found: bool = false
+    for workflow in workflows {
+        if workflow.id == workflow_id {
+            found = true
+            definition_json = if workflow.id == "diagnose-implement-review" {
+                blood_vibe.runs.builtin_preset_json()
+            } else {
+                std.json.encode<blood_vibe.runs.WorkflowDef>(workflow.clone())
+            }
+        }
+    }
+    if !found {
+        return http.Response.status(404u16)
+    }
+    let context: str = form_value(form, "context_json")
+    let initial_context: str = if context.trim().is_empty() { "{}".clone() } else { context }
+    let run: blood_vibe.store.WorkflowRun = blood_vibe.runs.workflow_launch(
+        new_id("workflow", now_ns),
+        project_id,
+        session_id,
+        definition_json,
+        initial_context,
+        form_value(form, "wake_prompt"),
+        now_ms,
+    )?
+    ok_html(blood_vibe.ui.render_workflow_drawer(run.id.clone())?)
+}
+
+priv fn step_workflow(run_id: str, now_ms: i64) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Process }
+    fails { sql.Error, blood_vibe.runs.RunsError }
+{
+    let found: Option<blood_vibe.store.WorkflowRun> = blood_vibe.store.get_workflow_run(run_id.clone())?
+    let .Some(run) = found else {
+        return http.Response.status(404u16)
+    }
+    let project: Option<blood_vibe.store.Project> = blood_vibe.store.get_project(run.project_id.clone())?
+    let project_root: str = ""
+    let shell: str = "sh"
+    if project is .Some(p) {
+        project_root = p.root_path.clone()
+        if !p.default_shell.is_empty() {
+            shell = p.default_shell.clone()
+        }
+    }
+    let _ = blood_vibe.runs.workflow_step(run_id.clone(), project_root, shell, now_ms)?
+    ok_html(blood_vibe.ui.render_workflow_drawer(run_id)?)
+}
+
+priv fn send_workflow_event(run_id: str, event: str, now_ms: i64) -> http.Response
+    needs { sql.Db }
+    fails { sql.Error, blood_vibe.runs.RunsError }
+{
+    let _ = blood_vibe.runs.workflow_send_event(run_id.clone(), event, now_ms)?
+    ok_html(blood_vibe.ui.render_workflow_drawer(run_id)?)
+}
+
+priv fn job_drawer(job_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let found: Option<blood_vibe.store.Job> = blood_vibe.store.get_job(job_id)?
+    let out: str = "<div class=\"drawer-section\">"
+    match found {
+        .None => out.push("<p class=\"empty-state\">Job not found.</p>"),
+        .Some(job) => {
+            out.push("<h3 class=\"drawer-title\">${blood_vibe.escape_html(job.group_name)}</h3>")
+            out.push("<p><span class=\"badge\">${blood_vibe.escape_html(job.status)}</span></p>")
+            out.push("<div class=\"field\"><span class=\"field-label\">Working directory</span><pre class=\"code-block\">${blood_vibe.escape_html(job.cwd)}</pre></div>")
+            out.push("<div class=\"field\"><span class=\"field-label\">Log</span><pre class=\"code-block\">${blood_vibe.escape_html(job.log_path)}</pre></div>")
+            out.push("<p class=\"muted\">Exit code: ${job.exit_code}</p>")
+        }
+    }
+    out.push("</div>")
+    ok_html(out)
+}
+
+priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Process, http.Client }
+    fails { sql.Error, blood_vibe.runs.RunsError, blood_vibe.llm.LlmError, std.Malformed }
+{
+    if http.unmatched_response(req) is .Some(response) {
+        return response
+    }
+    match req.route_id() {
+        HEALTH => blood_vibe.json_response(200u16, blood_vibe.render_health_json()),
+        ASSET => blood_vibe.static_asset_response(req.param(0u64) ?? ""),
+        SHELL => ok_html(blood_vibe.render_shell(
+            "blood-vibe",
+            "projects",
+            blood_vibe.ui.render_rail_projects()?,
+            blood_vibe.ui.render_welcome_stage(),
+            blood_vibe.store.count_unread_alerts()?,
+        )),
+        RAIL_PROJECTS => ok_html(blood_vibe.ui.render_rail_projects()?),
+        RAIL_CHATS => {
+            let query: Map<str, str> = request_query(req)?
+            ok_html(blood_vibe.ui.render_rail_chats(form_value(query, "project_id"))?)
+        }
+        RAIL_FILES => {
+            let query: Map<str, str> = request_query(req)?
+            ok_html(blood_vibe.ui.render_rail_files(form_value(query, "project_id"))?)
+        }
+        RAIL_RUNS => {
+            let query: Map<str, str> = request_query(req)?
+            ok_html(blood_vibe.ui.render_rail_runs(form_value(query, "project_id"))?)
+        }
+        RAIL_MEMORY => {
+            let query: Map<str, str> = request_query(req)?
+            ok_html(blood_vibe.ui.render_rail_memory(
+                form_value(query, "project_id"),
+                form_value(query, "q"),
+                form_value(query, "all_projects") != "",
+            )?)
+        }
+        ADD_PROJECT_MODAL => ok_html(blood_vibe.ui.render_add_project_modal()),
+        CREATE_PROJECT => {
+            let form: Map<str, str> = request_form(req)?
+            let shell: str = form_value(form, "default_shell")
+            let default_shell: str = if shell.is_empty() {
+                if std.os.target() is .Windows { "cmd.exe".clone() } else { "sh".clone() }
+            } else {
+                shell
+            }
+            let project: blood_vibe.store.Project = blood_vibe.store.Project {
+                id: new_id("project", now_ns),
+                name: form_value(form, "name"),
+                root_path: form_value(form, "root_path"),
+                default_shell,
+                default_provider_id: form_value(form, "default_provider_id"),
+                default_model: form_value(form, "default_model"),
+                created_at: now_ms,
+                last_opened_at: 0i64,
+                archived: 0i64,
+            }
+            let _ = blood_vibe.store.create_project(project)?
+            ok_html(blood_vibe.ui.render_rail_projects()?)
+        }
+        SETTINGS => ok_html(blood_vibe.ui.render_settings_modal()?),
+        CREATE_PROVIDER => {
+            let form: Map<str, str> = request_form(req)?
+            let provider: blood_vibe.store.Provider = blood_vibe.store.Provider {
+                id: new_id("provider", now_ns),
+                name: form_value(form, "name"),
+                base_url: form_value(form, "base_url"),
+                api_key: form_value(form, "api_key"),
+                default_model: form_value(form, "default_model"),
+                created_at: now_ms,
+            }
+            let _ = blood_vibe.store.create_provider(provider)?
+            ok_html(blood_vibe.ui.render_settings_modal()?)
+        }
+        NEW_SESSION => {
+            let form: Map<str, str> = request_form(req)?
+            let project_id: str = form_value(form, "project_id")
+            let project: Option<blood_vibe.store.Project> = if project_id.is_empty() {
+                .None
+            } else {
+                blood_vibe.store.get_project(project_id.clone())?
+            }
+            if !project_id.is_empty() && project is .None {
+                return http.Response.status(404u16)
+            }
+            let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
+            let first_provider: Option<blood_vibe.store.Provider> = providers.get_cloned(0u64)
+            let provider_id: str = match project.clone() {
+                .Some(p) => p.default_provider_id.clone(),
+                .None => "".clone(),
+            }
+            let model: str = match project.clone() {
+                .Some(p) => p.default_model.clone(),
+                .None => "".clone(),
+            }
+            if provider_id.is_empty() && first_provider is .Some(p) {
+                provider_id = p.id.clone()
+                if model.is_empty() {
+                    model = p.default_model.clone()
+                }
+            } else if model.is_empty() && !provider_id.is_empty() {
+                let configured: Option<blood_vibe.store.Provider> = blood_vibe.store.get_provider(provider_id.clone())?
+                if configured is .Some(p) {
+                    model = p.default_model.clone()
+                }
+            }
+            let title: str = form_value(form, "title")
+            let session_title: str = if !title.is_empty() {
+                title
+            } else {
+                match project {
+                    .Some(p) => "New ${p.name} chat",
+                    .None => "General chat",
+                }
+            }
+            let session: blood_vibe.store.Session = blood_vibe.store.Session {
+                id: new_id("session", now_ns),
+                project_id: project_id.clone(),
+                title: session_title.clone(),
+                provider_id,
+                model,
+                auto_approve_edits: 0i64,
+                auto_approve_shell: 0i64,
+                created_at: now_ms,
+                updated_at: now_ms,
+            }
+            let _ = blood_vibe.store.create_session(session.clone())?
+            if !project_id.is_empty() {
+                let _ = blood_vibe.store.touch_project_opened(project_id, now_ms)?
+            }
+            session_response(session.id.clone())?
+        }
+        GET_SESSION => session_response(req.param(0u64) ?? "")?,
+        SESSION_TOGGLES => update_session_toggles(req, req.param(0u64) ?? "")?,
+        SESSION_CHAT => chat(req, req.param(0u64) ?? "", now_ns, now_ms)?,
+        APPROVE => resolve_approval(req, req.param(0u64) ?? "", true, now_ms)?,
+        REJECT => resolve_approval(req, req.param(0u64) ?? "", false, now_ms)?,
+        FILE_DRAWER => {
+            let query: Map<str, str> = request_query(req)?
+            ok_html(blood_vibe.ui.render_file_drawer(
+                form_value(query, "project_id"),
+                form_value(query, "path"),
+            )?)
+        }
+        ALERTS => {
+            let _ = blood_vibe.runs.tick_due_schedules(now_ms)?
+            ok_html(blood_vibe.ui.render_alerts_drawer()?)
+        }
+        READ_ALERTS => {
+            let _ = blood_vibe.store.mark_all_alerts_read()?
+            ok_html(blood_vibe.ui.render_alerts_drawer()?)
+        }
+        WORKFLOWS => ok_html(blood_vibe.ui.render_rail_runs("")?),
+        LAUNCH_WORKFLOW => launch_workflow(req, now_ns, now_ms)?,
+        WORKFLOW_DRAWER => ok_html(blood_vibe.ui.render_workflow_drawer(req.param(0u64) ?? "")?),
+        WORKFLOW_STEP => step_workflow(req.param(0u64) ?? "", now_ms)?,
+        WORKFLOW_EVENT => send_workflow_event(req.param(0u64) ?? "", req.param(1u64) ?? "", now_ms)?,
+        MEMORY_DRAWER => {
+            let query: Map<str, str> = request_query(req)?
+            let offset: u64 = std.num.parse_u64(form_value(query, "offset")) ?? 0u64
+            ok_html(blood_vibe.ui.render_memory_drawer(req.param(0u64) ?? "", offset))
+        }
+        JOB_DRAWER => job_drawer(req.param(0u64) ?? "")?,
+        WORKFLOW_APPROVE => send_workflow_event(req.param(0u64) ?? "", "approve", now_ms)?,
+        WORKFLOW_REJECT => send_workflow_event(req.param(0u64) ?? "", "reject", now_ms)?,
+        WORKFLOW_CANCEL => send_workflow_event(req.param(0u64) ?? "", "cancel", now_ms)?,
+        ATTACH_FILE => {
+            let query: Map<str, str> = request_query(req)?
+            let project_id: str = blood_vibe.escape_html(form_value(query, "project_id"))
+            ok_html("<div class=\"modal-overlay\"><div class=\"modal-card\"><div class=\"modal-header\"><h2 class=\"modal-title\">Attach a file</h2></div><div class=\"modal-body\"><p>Mention a project-relative path with <strong>@path</strong> in your next message.</p><p class=\"muted monospace\">${project_id}</p></div></div></div>")
+        }
+        STOP_SESSION => session_response(req.param(0u64) ?? "")?,
+        GENERAL_CHAT => {
+            let sessions: Vec<blood_vibe.store.Session> = blood_vibe.store.list_sessions()?
+            if sessions.is_empty() {
+                ok_html(blood_vibe.ui.render_welcome_stage())
+            } else {
+                let latest: blood_vibe.store.Session = sessions[sessions.len() - 1u64].clone()
+                chat(req, latest.id.clone(), now_ns, now_ms)?
+            }
+        }
+        STOP_GENERAL_CHAT => http.Response.empty(200u16),
+        _ => http.Response.status(404u16),
+    }
+}
+
+/// The complete live application.  Provide this layer together with the store,
+/// host services and an HTTP client; tests can substitute in-memory layers.
+pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", HEALTH)?
+        b.add(http.Method.Get, "/assets/{file}", ASSET)?
+        b.add(http.Method.Get, "/", SHELL)?
+        b.add(http.Method.Get, "/rail/projects", RAIL_PROJECTS)?
+        b.add(http.Method.Get, "/rail/chats", RAIL_CHATS)?
+        b.add(http.Method.Get, "/rail/files", RAIL_FILES)?
+        b.add(http.Method.Get, "/rail/runs", RAIL_RUNS)?
+        b.add(http.Method.Get, "/rail/memory", RAIL_MEMORY)?
+        b.add(http.Method.Get, "/modals/add-project", ADD_PROJECT_MODAL)?
+        b.add(http.Method.Post, "/projects", CREATE_PROJECT)?
+        b.add(http.Method.Get, "/settings", SETTINGS)?
+        b.add(http.Method.Post, "/providers", CREATE_PROVIDER)?
+        b.add(http.Method.Post, "/sessions/new", NEW_SESSION)?
+        b.add(http.Method.Get, "/sessions/{id}", GET_SESSION)?
+        b.add(http.Method.Post, "/sessions/{id}/toggles", SESSION_TOGGLES)?
+        b.add(http.Method.Post, "/sessions/{id}/chat", SESSION_CHAT)?
+        b.add(http.Method.Post, "/approvals/{id}/approve", APPROVE)?
+        b.add(http.Method.Post, "/approvals/{id}/reject", REJECT)?
+        b.add(http.Method.Get, "/drawer/file", FILE_DRAWER)?
+        b.add(http.Method.Get, "/alerts", ALERTS)?
+        b.add(http.Method.Post, "/alerts/read-all", READ_ALERTS)?
+        b.add(http.Method.Get, "/workflows", WORKFLOWS)?
+        b.add(http.Method.Post, "/workflows/launch", LAUNCH_WORKFLOW)?
+        b.add(http.Method.Get, "/drawer/workflow/{id}", WORKFLOW_DRAWER)?
+        b.add(http.Method.Post, "/workflows/{id}/step", WORKFLOW_STEP)?
+        b.add(http.Method.Post, "/workflows/{id}/event/{event}", WORKFLOW_EVENT)?
+        b.add(http.Method.Get, "/drawer/memory/{id}", MEMORY_DRAWER)?
+        b.add(http.Method.Get, "/drawer/job/{id}", JOB_DRAWER)?
+        b.add(http.Method.Post, "/workflows/{id}/approve", WORKFLOW_APPROVE)?
+        b.add(http.Method.Post, "/workflows/{id}/reject", WORKFLOW_REJECT)?
+        b.add(http.Method.Post, "/workflows/{id}/cancel", WORKFLOW_CANCEL)?
+        b.add(http.Method.Get, "/files/attach", ATTACH_FILE)?
+        b.add(http.Method.Post, "/sessions/{id}/stop", STOP_SESSION)?
+        b.add(http.Method.Post, "/chat", GENERAL_CHAT)?
+        b.add(http.Method.Post, "/chat/stop", STOP_GENERAL_CHAT)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let now_ns: i64 = std.time.wall_ns()
+        let now_ms: i64 = now_ns / 1_000_000i64
+        try {
+            route(mut req, now_ns, now_ms)?
+        } catch {
+            _ => blood_vibe.html_response(
+                500u16,
+                "<section id=\"center-stage\" class=\"center-stage\"><p class=\"empty-state\">Internal Server Error</p></section>",
+            ),
+        }
+    }
+}

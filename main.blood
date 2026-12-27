@@ -1,11 +1,66 @@
 namespace blood_vibe
 
-pub fn greet() -> str {
-    "hello from blood_vibe\n"
+/// Run the single-binary blood-vibe HTTP server.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let port_text: str = std.sys.Env.var("BLOOD_VIBE_PORT") ?? "7878"
+        let parsed_port: u64 = std.num.parse_u64(port_text.trim()) ?? 7878u64
+        let port: u16 = if parsed_port == 0u64 || parsed_port > 65_535u64 {
+            7878u16
+        } else {
+            parsed_port.to_u16()
+        }
+        let db_path: str = std.sys.Env.var("BLOOD_VIBE_DB") ?? "blood-vibe.db"
+
+        try {
+            provide {
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.Client.Live,
+            sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}),
+            blood_vibe.server.App,
+        } {
+            try {
+                blood_vibe.store.init_schema()?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("blood-vibe database: ${err}")
+                    return 1u8
+                }
+            }
+            try {
+                std.sys.Stdio.write_out("blood-vibe listening on http://127.0.0.1:${port}\n")?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("blood-vibe stdout: ${err}")
+                    return 1u8
+                }
+            }
+            try {
+                http.serve(port)?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("blood-vibe server: I/O error")
+                    1u8
+                }
+                err => {
+                    std.sys.Stdio.eprintln("blood-vibe server: ${err}")
+                    1u8
+                }
+            }
+        }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("blood-vibe database open: ${err}")
+                1u8
+            }
+        }
+    }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+pub fn greet() -> str {
+    "hello from blood_vibe\n"
 }
 
 test "greets" {

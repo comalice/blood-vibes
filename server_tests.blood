@@ -1,0 +1,262 @@
+/// Slice 4B route tests.  Every request crosses the real `http.App` router and
+/// handler while SQLite stays fresh and in memory for each test.
+namespace blood_vibe.server;
+
+priv fn response_text(response: http.Response) -> str {
+    std.bytes.to_str(response.body.as_bytes()) ?? ""
+}
+
+priv fn seed_project(id: str, name: str) -> blood_vibe.store.Project {
+    blood_vibe.store.Project {
+        id: id.clone(),
+        name: name.clone(),
+        root_path: "/work/alpha",
+        default_shell: "sh",
+        default_provider_id: "provider-1",
+        default_model: "project-model",
+        created_at: 1i64,
+        last_opened_at: 0i64,
+        archived: 0i64,
+    }
+}
+
+priv fn seed_provider() -> blood_vibe.store.Provider {
+    blood_vibe.store.Provider {
+        id: "provider-1",
+        name: "Ollama",
+        base_url: "http://localhost:11434/v1",
+        api_key: "",
+        default_model: "provider-model",
+        created_at: 1i64,
+    }
+}
+
+priv fn seed_session(id: str, project_id: str, title: str) -> blood_vibe.store.Session {
+    blood_vibe.store.Session {
+        id: id.clone(),
+        project_id: project_id.clone(),
+        title: title.clone(),
+        provider_id: "provider-1",
+        model: "provider-model",
+        auto_approve_edits: 0i64,
+        auto_approve_shell: 0i64,
+        created_at: 1i64,
+        updated_at: 1i64,
+    }
+}
+
+test "GET health returns the JSON health document" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let response: http.Response = http.call(.Get, "/health")
+        assert response.status == 200u16
+        assert response.content_type == "application/json; charset=utf-8"
+        assert response_text(response) == blood_vibe.render_health_json()
+    }
+}
+
+test "GET root renders the full application shell" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let response: http.Response = http.call(.Get, "/")
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("<!doctype html>")
+        assert body.contains("Welcome to blood-vibe")
+        assert body.contains("id=\"rail-content\"")
+    }
+}
+
+test "POST projects parses the form and persists a generated project" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let response: http.Response = http.call(
+            .Post,
+            "/projects",
+            "Content-Type: application/x-www-form-urlencoded",
+            "name=Alpha+Project&root_path=%2Fwork%2Falpha&default_shell=sh&default_model=gpt-test",
+        )
+        assert response.status == 200u16
+        assert response_text(response).contains("Alpha Project")
+        let projects: Vec<blood_vibe.store.Project> = blood_vibe.store.list_projects()?
+        assert projects.len() == 1u64
+        assert !projects[0].id.is_empty()
+        assert projects[0].name == "Alpha Project"
+        assert projects[0].root_path == "/work/alpha"
+        assert projects[0].default_shell == "sh"
+        assert projects[0].default_model == "gpt-test"
+    }
+}
+
+test "POST providers parses the form and persists the provider" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let response: http.Response = http.call(
+            .Post,
+            "/providers",
+            "Content-Type: application/x-www-form-urlencoded",
+            "name=OpenRouter&base_url=https%3A%2F%2Fopenrouter.ai%2Fapi%2Fv1&api_key=sk-test&default_model=gpt-test",
+        )
+        assert response.status == 200u16
+        assert response_text(response).contains("OpenRouter")
+        let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
+        assert providers.len() == 1u64
+        assert !providers[0].id.is_empty()
+        assert providers[0].base_url == "https://openrouter.ai/api/v1"
+        assert providers[0].api_key == "sk-test"
+        assert providers[0].default_model == "gpt-test"
+    }
+}
+
+test "POST sessions new inherits project and provider defaults" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_provider(seed_provider())?
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/new",
+            "Content-Type: application/x-www-form-urlencoded",
+            "project_id=project-1",
+        )
+        assert response.status == 200u16
+        assert response_text(response).contains("New Alpha chat")
+        let sessions: Vec<blood_vibe.store.Session> = blood_vibe.store.list_sessions()?
+        assert sessions.len() == 1u64
+        assert !sessions[0].id.is_empty()
+        assert sessions[0].project_id == "project-1"
+        assert sessions[0].provider_id == "provider-1"
+        assert sessions[0].model == "project-model"
+    }
+}
+
+test "GET rail projects returns the updated project fragment" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let response: http.Response = http.call(.Get, "/rail/projects")
+        assert response.status == 200u16
+        assert response_text(response).contains("Alpha")
+        assert response_text(response).contains("/rail/chats?project_id=project-1")
+    }
+}
+
+test "GET rail chats filters sessions by project" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "project-1", "Alpha chat"))?
+        let _ = blood_vibe.store.create_session(seed_session("session-2", "", "General chat"))?
+        let response: http.Response = http.call(.Get, "/rail/chats?project_id=project-1")
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("Alpha chat")
+        assert !body.contains("General chat")
+    }
+}
+
+test "GET alerts ticks schedules and returns the alerts drawer" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_alert(blood_vibe.store.Alert {
+            id: "alert-1",
+            project_id: "project-1",
+            session_id: "session-1",
+            kind: "job",
+            title: "Build finished",
+            body: "The build succeeded",
+            is_read: 0i64,
+            created_at: 1i64,
+        })?
+        let response: http.Response = http.call(.Get, "/alerts")
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("Build finished")
+        assert body.contains("The build succeeded")
+        assert body.contains("Pending Approvals")
+    }
+}
+
+test "POST chat without a provider stores a helpful assistant reply" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "", "General chat"))?
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/chat",
+            "Content-Type: application/x-www-form-urlencoded",
+            "prompt=hello",
+        )
+        assert response.status == 200u16
+        assert response_text(response).contains("No LLM provider is configured")
+        let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session("session-1")?
+        assert messages.len() == 2u64
+        assert messages[0].role == "user"
+        assert messages[0].content == "hello"
+        assert messages[1].role == "assistant"
+        assert messages[1].content.contains("OpenRouter or Ollama")
+    }
+}
