@@ -1263,34 +1263,63 @@ priv fn resolve_approval_inner(approval_id: str, approve: bool, now_ms: i64) -> 
     }
 
     if approval.kind == "write" {
-        let args: WriteFileArgs = parse_args(approval.payload_json, "write_file")?
-        let plan: blood_vibe.tools_fs.EditPlan = plan_write(project.root_path.clone(), args)?
-        apply_edit(plan)?
-        mark_status(approval.id, "approved")?
-        let text: str = write_success(args.path, plan.unified_diff)
-        record_tool_message(approval, text, now_ms)?
-        return .Completed(text)
+        let result: Result<str, AgentError> = try {
+            let args: WriteFileArgs = parse_args(approval.payload_json, "write_file")?
+            let plan: blood_vibe.tools_fs.EditPlan = plan_write(project.root_path.clone(), args)?
+            apply_edit(plan)?
+            .Ok(write_success(args.path, plan.unified_diff))
+        } catch {
+            err => .Err(err),
+        }
+        return finish_approved_execution(approval, result, now_ms)?
     }
 
     if approval.kind == "edit" {
-        let args: EditFileArgs = parse_args(approval.payload_json, "edit_file")?
-        let plan: blood_vibe.tools_fs.EditPlan = plan_edit(project.root_path, args)?
-        apply_edit(plan)?
-        mark_status(approval.id, "approved")?
-        let text: str = edit_success(args.path, plan.unified_diff)
-        record_tool_message(approval, text, now_ms)?
-        return .Completed(text)
+        let result: Result<str, AgentError> = try {
+            let args: EditFileArgs = parse_args(approval.payload_json, "edit_file")?
+            let plan: blood_vibe.tools_fs.EditPlan = plan_edit(project.root_path, args)?
+            apply_edit(plan)?
+            .Ok(edit_success(args.path, plan.unified_diff))
+        } catch {
+            err => .Err(err),
+        }
+        return finish_approved_execution(approval, result, now_ms)?
     }
 
     if approval.kind == "shell" {
-        let args: RunShellArgs = parse_args(approval.payload_json, "run_shell")?
-        let text: str = execute_shell(project, args)?
-        mark_status(approval.id, "approved")?
-        record_tool_message(approval, text, now_ms)?
-        return .Completed(text)
+        let result: Result<str, AgentError> = try {
+            let args: RunShellArgs = parse_args(approval.payload_json, "run_shell")?
+            .Ok(execute_shell(project, args)?)
+        } catch {
+            err => .Err(err),
+        }
+        return finish_approved_execution(approval, result, now_ms)?
     }
 
     .Failed("unknown approval kind: ${approval.kind}")
+}
+
+priv fn finish_approved_execution(
+    approval: blood_vibe.store.PendingApproval,
+    result: Result<str, AgentError>,
+    now_ms: i64,
+) -> ToolOutcome
+    needs { sql.Db }
+    fails { AgentError }
+{
+    match result {
+        .Ok(text) => {
+            mark_status(approval.id, "approved")?
+            record_tool_message(approval, text.clone(), now_ms)?
+            .Completed(text.clone())
+        }
+        .Err(AgentError.Message(reason)) => {
+            mark_status(approval.id, "failed")?
+            let text: str = "Error executing approved action: ${reason}"
+            record_tool_message(approval, text.clone(), now_ms)?
+            .Completed(text)
+        }
+    }
 }
 
 /// Resolve a pending approval, revalidating edits before applying them.

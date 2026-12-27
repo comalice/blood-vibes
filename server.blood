@@ -572,6 +572,13 @@ priv fn resolve_approval_route(
         .None => "".clone(),
     }
     let outcome: blood_vibe.agent.ToolOutcome = blood_vibe.agent.resolve_approval(approval_id, approve, now_ms)
+    let error_toast: str = match outcome {
+        .Failed(reason) => {
+            let safe_reason: str = blood_vibe.escape_html(reason)
+            "<div id=\"bv-toast\" class=\"bv-toast is-error is-visible\" role=\"status\" aria-live=\"polite\" hx-swap-oob=\"outerHTML\">${safe_reason}</div>"
+        }
+        _ => "".clone(),
+    }
     let succeeded: bool = match outcome {
         .Completed(_) => true,
         _ => false,
@@ -597,12 +604,16 @@ priv fn resolve_approval_route(
         if target == "drawer-content" && !session_id.is_empty() {
             let stage: str = blood_vibe.ui.render_session_stage(session_id)?
             let badge: str = alerts_badge_oob()?
-            ok_html("${drawer}<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">${stage}</main>${badge}")
+            ok_html("${drawer}<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">${stage}</main>${badge}${error_toast}")
         } else {
-            ok_html(drawer)
+            ok_html("${drawer}${error_toast}")
         }
-    } else {
+    } else if error_toast.is_empty() {
         session_response(session_id)?
+    } else {
+        let stage: str = blood_vibe.ui.render_session_stage(session_id)?
+        let badge: str = alerts_badge_oob()?
+        ok_html("${stage}${badge}${error_toast}")
     }
 }
 
