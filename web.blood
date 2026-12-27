@@ -225,13 +225,17 @@ pub fn render_shell(
                 links[i].setAttribute('data-project-id', id);
                 links[i].setAttribute('hx-get', projectPath);
                 if (links[i].tagName === 'A') links[i].setAttribute('href', projectPath);
+                if (window.htmx) htmx.process(links[i]);
             }
             var overviewLabel = document.getElementById('project-overview-label');
             if (overviewLabel) overviewLabel.textContent = id ? 'Project overview' : 'General overview';
             var settings = document.getElementById('project-settings-button');
             if (settings) {
                 settings.style.display = id ? '' : 'none';
-                if (id) settings.setAttribute('hx-get', '/projects/' + encodeURIComponent(id) + '/settings');
+                if (id) {
+                    settings.setAttribute('hx-get', '/projects/' + encodeURIComponent(id) + '/settings');
+                    if (window.htmx) htmx.process(settings);
+                }
             }
             var tabs = document.querySelectorAll('.rail-tab');
             for (var j = 0; j < tabs.length; j++) {
@@ -239,8 +243,19 @@ pub fn render_shell(
                 var href = route + (route.indexOf('?') === -1 ? '?' : '&') + 'project_id=' + encodeURIComponent(id);
                 tabs[j].setAttribute('hx-get', href);
                 tabs[j].setAttribute('href', href);
+                if (window.htmx) htmx.process(tabs[j]);
             }
         }
+        document.body.addEventListener('htmx:configRequest', function(e) {
+            var elt = e.detail && e.detail.elt;
+            if (!elt || !elt.classList || !elt.classList.contains('rail-tab')) return;
+            var shell = document.getElementById('app-shell');
+            var pid = shell ? (shell.getAttribute('data-project-id') || '') : '';
+            var route = elt.getAttribute('data-route') || '';
+            if (route) {
+                e.detail.path = route + '?project_id=' + encodeURIComponent(pid);
+            }
+        });
         function bvReloadRail() {
             var shell = document.getElementById('app-shell');
             var pid = shell ? (shell.getAttribute('data-project-id') || '') : '';
