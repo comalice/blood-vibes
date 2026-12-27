@@ -86,7 +86,6 @@ priv struct WireToolCall {
 @derive(std.Json)
 priv struct WireMessage {
     role: str
-    @std.Json(omit_empty: true)
     content: str = ""
     @std.Json(omit_empty: true)
     tool_calls: Vec<WireToolCall> = []
