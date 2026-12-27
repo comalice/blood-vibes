@@ -132,7 +132,7 @@ test "POST providers parses the form and persists the provider" {
         assert !providers[0].id.is_empty()
         assert providers[0].base_url == "https://openrouter.ai/api/v1"
         assert providers[0].api_key == "sk-test"
-        assert providers[0].default_model == "gpt-test"
+        assert providers[0].default_model == ""
     }
 }
 
@@ -251,12 +251,63 @@ test "POST chat without a provider stores a helpful assistant reply" {
             "prompt=hello",
         )
         assert response.status == 200u16
-        assert response_text(response).contains("No LLM provider is configured")
+        assert response_text(response).contains("No LLM model is configured")
         let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session("session-1")?
         assert messages.len() == 2u64
         assert messages[0].role == "user"
         assert messages[0].content == "hello"
         assert messages[1].role == "assistant"
-        assert messages[1].content.contains("OpenRouter or Ollama")
+        assert messages[1].content.contains("Settings")
+    }
+}
+
+test "Settings models tab registers models, assigns roles, and switches session model" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_provider(blood_vibe.store.Provider {
+            id: "prov-1",
+            name: "OpenRouter",
+            base_url: "https://openrouter.ai/api/v1",
+            api_key: "sk-test",
+            default_model: "",
+            created_at: 1i64,
+        })?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "", "General chat"))?
+
+        let add_model: http.Response = http.call(
+            .Post,
+            "/models",
+            "Content-Type: application/x-www-form-urlencoded",
+            "provider_id=prov-1&model_id=deepseek%2Fdeepseek-v4.1-flash&label=DeepSeek+Flash",
+        )
+        assert add_model.status == 200u16
+        assert response_text(add_model).contains("deepseek/deepseek-v4.1-flash")
+
+        let set_role: http.Response = http.call(
+            .Post,
+            "/settings/roles",
+            "Content-Type: application/x-www-form-urlencoded",
+            "role=session_title&model_ref=prov-1%3A%3Adeepseek%2Fdeepseek-v4.1-flash",
+        )
+        assert set_role.status == 200u16
+        let role_opt: Option<blood_vibe.store.ModelRole> = blood_vibe.store.get_model_role("session_title")?
+        assert role_opt is .Some(r) && r.provider_id == "prov-1" && r.model_id == "deepseek/deepseek-v4.1-flash"
+
+        let switch_res: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/model",
+            "Content-Type: application/x-www-form-urlencoded",
+            "model_ref=prov-1%3A%3Adeepseek%2Fdeepseek-v4.1-flash",
+        )
+        assert switch_res.status == 200u16
+        let sess_opt: Option<blood_vibe.store.Session> = blood_vibe.store.get_session("session-1")?
+        assert sess_opt is .Some(s) && s.provider_id == "prov-1" && s.model == "deepseek/deepseek-v4.1-flash"
     }
 }

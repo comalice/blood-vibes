@@ -132,6 +132,23 @@ pub struct PendingApproval {
     pub created_at: i64
 }
 
+@derive(Eq, Show, sql.Row)
+pub struct ModelEntry {
+    pub id: str
+    pub provider_id: str
+    pub model_id: str
+    pub label: str
+    pub created_at: i64
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct ModelRole {
+    pub role: str
+    pub provider_id: str
+    pub model_id: str
+    pub updated_at: i64
+}
+
 // ---------------------------------------------------------------------------
 // Schema
 // ---------------------------------------------------------------------------
@@ -248,6 +265,22 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
             created_at INTEGER NOT NULL DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS models (
+            id TEXT PRIMARY KEY,
+            provider_id TEXT NOT NULL DEFAULT '',
+            model_id TEXT NOT NULL DEFAULT '',
+            label TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS model_roles (
+            role TEXT PRIMARY KEY,
+            provider_id TEXT NOT NULL DEFAULT '',
+            model_id TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_models_provider ON models(provider_id);
         CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
         CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
         CREATE INDEX IF NOT EXISTS idx_jobs_project ON jobs(project_id);
@@ -420,6 +453,20 @@ pub fn set_session_auto_approve(id: str, edits: i64, shell: i64) -> i64 needs { 
 
 pub fn touch_session(id: str, updated_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.exec("UPDATE sessions SET updated_at = ? WHERE id = ?", [sql.int(updated_at), sql.text(id)])?
+}
+
+pub fn update_session_title(id: str, title: str, updated_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+        [sql.text(title), sql.int(updated_at), sql.text(id)],
+    )?
+}
+
+pub fn update_session_model(id: str, provider_id: str, model: str, updated_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE sessions SET provider_id = ?, model = ?, updated_at = ? WHERE id = ?",
+        [sql.text(provider_id), sql.text(model), sql.int(updated_at), sql.text(id)],
+    )?
 }
 
 pub fn delete_session(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -830,6 +877,67 @@ pub fn set_pending_approval_status(id: str, status: str) -> i64 needs { sql.Db }
 
 pub fn delete_pending_approval(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.exec("DELETE FROM pending_approvals WHERE id = ?", [sql.text(id)])?
+}
+
+// ---------------------------------------------------------------------------
+// Models and model role assignments
+// ---------------------------------------------------------------------------
+
+pub fn create_model(m: ModelEntry) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO models(id, provider_id, model_id, label, created_at) VALUES(?, ?, ?, ?, ?)",
+        [sql.text(m.id), sql.text(m.provider_id), sql.text(m.model_id), sql.text(m.label), sql.int(m.created_at)],
+    )?
+}
+
+pub fn get_model(id: str) -> Option<ModelEntry> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<ModelEntry>(
+        "SELECT id, provider_id, model_id, label, created_at FROM models WHERE id = ?",
+        [sql.text(id)],
+    )?
+}
+
+pub fn list_models() -> Vec<ModelEntry> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<ModelEntry>(
+        "SELECT id, provider_id, model_id, label, created_at FROM models ORDER BY created_at ASC, id ASC",
+        [],
+    )?
+}
+
+pub fn list_models_by_provider(provider_id: str) -> Vec<ModelEntry> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<ModelEntry>(
+        "SELECT id, provider_id, model_id, label, created_at FROM models WHERE provider_id = ? ORDER BY created_at ASC, id ASC",
+        [sql.text(provider_id)],
+    )?
+}
+
+pub fn delete_model(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM models WHERE id = ?", [sql.text(id)])?
+}
+
+pub fn upsert_model_role(r: ModelRole) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO model_roles(role, provider_id, model_id, updated_at) VALUES(?, ?, ?, ?) ON CONFLICT(role) DO UPDATE SET provider_id = excluded.provider_id, model_id = excluded.model_id, updated_at = excluded.updated_at",
+        [sql.text(r.role), sql.text(r.provider_id), sql.text(r.model_id), sql.int(r.updated_at)],
+    )?
+}
+
+pub fn get_model_role(role: str) -> Option<ModelRole> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<ModelRole>(
+        "SELECT role, provider_id, model_id, updated_at FROM model_roles WHERE role = ?",
+        [sql.text(role)],
+    )?
+}
+
+pub fn list_model_roles() -> Vec<ModelRole> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<ModelRole>(
+        "SELECT role, provider_id, model_id, updated_at FROM model_roles ORDER BY role ASC",
+        [],
+    )?
+}
+
+pub fn delete_model_role(role: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM model_roles WHERE role = ?", [sql.text(role)])?
 }
 
 // ---------------------------------------------------------------------------

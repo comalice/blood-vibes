@@ -19,6 +19,8 @@ test "init_schema is idempotent and starts empty" {
         assert list_schedules()?.len() == 0u64
         assert list_alerts()?.len() == 0u64
         assert list_pending_approvals()?.len() == 0u64
+        assert list_models()?.len() == 0u64
+        assert list_model_roles()?.len() == 0u64
         assert count_unread_alerts()? == 0
     }
 }
@@ -591,5 +593,134 @@ test "pending approvals move from pending to approved or rejected" {
 
         assert delete_pending_approval("pa-2")? == 1
         assert list_pending_approvals()?.len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+test "models crud and filtering by provider" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        assert create_model(ModelEntry {
+            id: "m-1"
+            provider_id: "prov-1"
+            model_id: "anthropic/claude-sonnet"
+            label: "Claude Sonnet"
+            created_at: 1i64
+        })? == 1
+        assert create_model(ModelEntry {
+            id: "m-2"
+            provider_id: "prov-1"
+            model_id: "openai/gpt-4o"
+            label: "GPT-4o"
+            created_at: 2i64
+        })? == 1
+        assert create_model(ModelEntry {
+            id: "m-3"
+            provider_id: "prov-2"
+            model_id: "llama3"
+            label: "Llama 3"
+            created_at: 3i64
+        })? == 1
+
+        assert list_models()?.len() == 3u64
+        assert list_models_by_provider("prov-1")?.len() == 2u64
+        assert list_models_by_provider("prov-2")?.len() == 1u64
+        assert list_models_by_provider("prov-missing")?.len() == 0u64
+        assert get_model("m-2")? is .Some(m) && m.model_id == "openai/gpt-4o" && m.label == "GPT-4o"
+        assert get_model("missing")? is .None
+
+        assert delete_model("m-1")? == 1
+        assert list_models()?.len() == 2u64
+        assert list_models_by_provider("prov-1")?.len() == 1u64
+        assert get_model("m-1")? is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model role assignments
+// ---------------------------------------------------------------------------
+
+test "model roles upsert get list and delete" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        assert upsert_model_role(ModelRole {
+            role: "chat"
+            provider_id: "prov-1"
+            model_id: "anthropic/claude-sonnet"
+            updated_at: 1i64
+        })? == 1
+        assert upsert_model_role(ModelRole {
+            role: "compaction"
+            provider_id: "prov-2"
+            model_id: "llama3"
+            updated_at: 2i64
+        })? == 1
+        assert upsert_model_role(ModelRole {
+            role: "summarization"
+            provider_id: "prov-1"
+            model_id: "openai/gpt-4o-mini"
+            updated_at: 3i64
+        })? == 1
+        assert upsert_model_role(ModelRole {
+            role: "session_title"
+            provider_id: "prov-1"
+            model_id: "openai/gpt-4o-mini"
+            updated_at: 4i64
+        })? == 1
+
+        assert list_model_roles()?.len() == 4u64
+        assert get_model_role("chat")? is .Some(r) && r.provider_id == "prov-1" && r.model_id == "anthropic/claude-sonnet"
+        assert get_model_role("compaction")? is .Some(r) && r.provider_id == "prov-2"
+        assert get_model_role("summarization")? is .Some(r) && r.model_id == "openai/gpt-4o-mini"
+        assert get_model_role("session_title")? is .Some(r) && r.updated_at == 4
+        assert get_model_role("missing")? is .None
+
+        assert upsert_model_role(ModelRole {
+            role: "chat"
+            provider_id: "prov-2"
+            model_id: "llama3"
+            updated_at: 5i64
+        })? == 1
+        assert list_model_roles()?.len() == 4u64
+        assert get_model_role("chat")? is .Some(r) && r.provider_id == "prov-2" && r.model_id == "llama3" && r.updated_at == 5
+
+        assert delete_model_role("compaction")? == 1
+        assert list_model_roles()?.len() == 3u64
+        assert get_model_role("compaction")? is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session title and model updates
+// ---------------------------------------------------------------------------
+
+test "update_session_title and update_session_model" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        assert create_session(Session {
+            id: "s-1"
+            project_id: "p-1"
+            title: "Untitled"
+            provider_id: "prov-1"
+            model: "m-a"
+            auto_approve_edits: 0i64
+            auto_approve_shell: 0i64
+            created_at: 1i64
+            updated_at: 1i64
+        })? == 1
+
+        assert update_session_title("s-1", "Refactor store", 20i64)? == 1
+        assert get_session("s-1")? is .Some(s) && s.title == "Refactor store" && s.updated_at == 20
+
+        assert update_session_model("s-1", "prov-2", "m-b", 30i64)? == 1
+        assert get_session("s-1")? is .Some(s) && s.provider_id == "prov-2" && s.model == "m-b" && s.updated_at == 30
+
+        assert update_session_title("missing", "x", 31i64)? == 0
+        assert update_session_model("missing", "prov-2", "m-b", 32i64)? == 0
     }
 }

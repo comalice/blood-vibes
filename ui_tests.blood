@@ -57,6 +57,16 @@ priv fn make_provider(id: str, name: str, api_key: str) -> blood_vibe.store.Prov
     }
 }
 
+priv fn make_model(id: str, provider_id: str, model_id: str, label: str) -> blood_vibe.store.ModelEntry {
+    blood_vibe.store.ModelEntry {
+        id: id.clone(),
+        provider_id: provider_id.clone(),
+        model_id: model_id.clone(),
+        label: label.clone(),
+        created_at: 1i64,
+    }
+}
+
 priv fn make_alert(id: str, title: str, body: str) -> blood_vibe.store.Alert {
     blood_vibe.store.Alert {
         id: id.clone(),
@@ -278,6 +288,26 @@ test "render_session_stage renders toggles, messages, inline approval, and compo
     }
 }
 
+test "render_session_stage offers registered models and Auto-title in the top bar" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_provider(make_provider("prov-1", "OpenRouter", "sk-secret-value"))? == 1
+        assert blood_vibe.store.create_model(make_model("model-1", "prov-1", "gpt-4o", "GPT-4o"))? == 1
+        let session: blood_vibe.store.Session = make_session("s-1", "", "Model chat", "gpt-4o")
+        session.provider_id = "prov-1"
+        assert blood_vibe.store.create_session(session)? == 1
+
+        let html: str = render_session_stage("s-1")?
+        assert html.contains("hx-post=\"/sessions/s-1/model\"")
+        assert html.contains("name=\"model_ref\"")
+        assert html.contains("onchange=\"htmx.trigger(this.form,'submit')\"")
+        assert html.contains("value=\"prov-1::gpt-4o\" selected")
+        assert html.contains("GPT-4o")
+        assert html.contains("hx-post=\"/sessions/s-1/autotitle\"")
+        assert html.contains("Auto-title")
+    }
+}
+
 test "render_session_stage reports a missing session and render_welcome_stage is clean" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         blood_vibe.store.init_schema()?
@@ -367,24 +397,82 @@ test "render_memory_drawer renders text, replies, and a next-page button" {
     }
 }
 
-test "render_settings_modal masks provider keys and offers an add form" {
+test "render_settings_modal providers tab masks keys and is divorced from models" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         blood_vibe.store.init_schema()?
         assert blood_vibe.store.create_provider(make_provider("prov-1", "OpenRouter", "sk-1234567890"))? == 1
 
         let html: str = render_settings_modal()?
+        assert html.contains("Settings")
+        assert html.contains("hx-get=\"/settings?tab=providers\"")
+        assert html.contains("hx-get=\"/settings?tab=models\"")
         assert html.contains("OpenRouter")
         assert html.contains("sk-1…")
         assert !html.contains("sk-1234567890")
+        assert !html.contains("openai/gpt-4o-mini")
+        assert html.contains("hx-post=\"/providers/prov-1/delete\"")
         assert html.contains("hx-get=\"/settings/providers/new\"")
         assert html.contains("+ Add New Provider")
         assert html.contains("Upstream Presets")
+        assert html.contains("hx-get=\"/settings/providers/new?preset=openrouter\"")
 
         let form_html: str = render_provider_form("openrouter")
         assert form_html.contains("hx-post=\"/providers\"")
+        assert form_html.contains("name=\"name\"")
+        assert form_html.contains("name=\"base_url\"")
         assert form_html.contains("name=\"api_key\"")
         assert form_html.contains("https://openrouter.ai/api/v1")
+        assert !form_html.contains("default_model")
+        assert !form_html.contains("provider-models-list")
+        assert !form_html.contains("deepseek/deepseek-v4.1-flash")
+    }
+}
+
+test "render_settings_models_modal renders roles, registered models, and the model form" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_provider(make_provider("prov-1", "OpenRouter", "sk-1234567890"))? == 1
+        assert blood_vibe.store.create_model(make_model("model-1", "prov-1", "gpt-4o", "GPT-4o"))? == 1
+        assert blood_vibe.store.upsert_model_role(blood_vibe.store.ModelRole {
+            role: "chat",
+            provider_id: "prov-1",
+            model_id: "gpt-4o",
+            updated_at: 1i64,
+        })? == 1
+
+        let html: str = render_settings_models_modal()?
+        assert html.contains("hx-get=\"/settings?tab=providers\"")
+        assert html.contains("hx-get=\"/settings?tab=models\"")
+        assert html.contains("Role Assignments")
+        assert html.contains("Chat (default)")
+        assert html.contains("Compaction")
+        assert html.contains("Summarization")
+        assert html.contains("Session Title")
+        assert html.contains("hx-post=\"/settings/roles\"")
+        assert html.contains("name=\"model_ref\"")
+        assert html.contains("value=\"prov-1::gpt-4o\" selected")
+        assert html.contains("OpenRouter / gpt-4o")
+        for role in ["chat", "compaction", "summarization", "session_title"] {
+            assert html.contains("name=\"role\" value=\"${role}\"")
+        }
+        assert html.contains("Registered Models")
+        assert html.contains("GPT-4o")
+        assert html.contains("hx-post=\"/models/model-1/delete\"")
+        assert html.contains("hx-get=\"/settings/models/new\"")
+        assert html.contains("id=\"model-form-slot\"")
+
+        let tab_html: str = render_settings_modal_tab("models")?
+        assert tab_html.contains("Role Assignments")
+
+        let form_html: str = render_model_form()?
+        assert form_html.contains("hx-post=\"/models\"")
+        assert form_html.contains("name=\"provider_id\"")
+        assert form_html.contains("value=\"prov-1\"")
+        assert form_html.contains("name=\"model_id\" list=\"upstream-models-datalist\"")
+        assert form_html.contains("id=\"upstream-models-datalist\"")
         assert form_html.contains("deepseek/deepseek-v4.1-flash")
+        assert form_html.contains("name=\"label\"")
+        assert form_html.contains("Save Model")
     }
 }
 

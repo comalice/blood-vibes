@@ -142,6 +142,41 @@ priv fn mask_api_key(key: str) -> str {
     }
 }
 
+priv fn provider_display_name(providers: Vec<blood_vibe.store.Provider>, provider_id: str) -> str {
+    for provider in providers {
+        if provider.id == provider_id {
+            return provider.name.clone()
+        }
+    }
+    provider_id.clone()
+}
+
+priv fn model_role_label(role: str) -> str {
+    if role == "chat" {
+        "Chat (default)".clone()
+    } else if role == "compaction" {
+        "Compaction".clone()
+    } else if role == "summarization" {
+        "Summarization".clone()
+    } else {
+        "Session Title".clone()
+    }
+}
+
+priv fn model_role_matches(
+    roles: Vec<blood_vibe.store.ModelRole>,
+    role: str,
+    provider_id: str,
+    model_id: str,
+) -> bool {
+    for assigned in roles {
+        if assigned.role == role && assigned.provider_id == provider_id && assigned.model_id == model_id {
+            return true
+        }
+    }
+    false
+}
+
 /// Opens the contextual right drawer when a fragment link is clicked.
 priv const DRAWER_OPEN: str = "document.getElementById('app-shell').classList.add('drawer-open')"
 
@@ -473,8 +508,8 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     }
     let safe_id: str = blood_vibe.escape_html(session.id)
     let safe_title: str = blood_vibe.escape_html(session.title)
-    let safe_model: str = blood_vibe.escape_html(session.model)
     let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
+    let models: Vec<blood_vibe.store.ModelEntry> = blood_vibe.store.list_models()?
     let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session(session.id)?
     let approvals: Vec<blood_vibe.store.PendingApproval> = blood_vibe.store.list_pending_approvals_by_session(session.id)?
     let active_runs: Vec<blood_vibe.store.WorkflowRun> = blood_vibe.store.list_workflow_runs_by_session(session.id)?
@@ -487,23 +522,24 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     out.push("<span class=\"topbar-title\">${safe_title}</span>")
     out.push("</div>")
     out.push("<div class=\"top-bar-actions\">")
-    out.push("<select class=\"select\" name=\"provider_id\" hx-post=\"/sessions/${safe_id}/toggles\" hx-target=\"#center-stage\">")
-    for prov in providers {
-        let safe_pid: str = blood_vibe.escape_html(prov.id)
-        let safe_pname: str = blood_vibe.escape_html(prov.name)
-        let selected: str = if prov.id == session.provider_id { "selected".clone() } else { "".clone() }
-        out.push("<option value=\"${safe_pid}\" ${selected}>${safe_pname}</option>")
-    }
-    out.push("</select>")
-    out.push("<select class=\"select\" name=\"model\" hx-post=\"/sessions/${safe_id}/toggles\" hx-target=\"#center-stage\">")
-    out.push("<option value=\"${safe_model}\" selected>${safe_model}</option>")
-    for prov in providers {
-        let safe_default: str = blood_vibe.escape_html(prov.default_model)
-        if !prov.default_model.is_empty() && prov.default_model != session.model {
-            out.push("<option value=\"${safe_default}\">${safe_default}</option>")
+    out.push("<form class=\"topbar-model-form\" hx-post=\"/sessions/${safe_id}/model\" hx-target=\"#center-stage\">")
+    out.push("<select class=\"select\" name=\"model_ref\" aria-label=\"Model\" onchange=\"htmx.trigger(this.form,'submit')\">")
+    for m in models {
+        let model_ref: str = "${m.provider_id}::${m.model_id}"
+        let safe_ref: str = blood_vibe.escape_html(model_ref)
+        let provider_name: str = provider_display_name(providers, m.provider_id)
+        let label: str = if m.label.is_empty() { "${provider_name} / ${m.model_id}" } else { m.label.clone() }
+        let safe_label: str = blood_vibe.escape_html(label)
+        let selected: str = if m.provider_id == session.provider_id && m.model_id == session.model {
+            "selected".clone()
+        } else {
+            "".clone()
         }
+        out.push("<option value=\"${safe_ref}\" ${selected}>${safe_label}</option>")
     }
     out.push("</select>")
+    out.push("</form>")
+    out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/sessions/${safe_id}/autotitle\" hx-target=\"#center-stage\">Auto-title</button>")
     out.push("<label class=\"toggle\"><input type=\"checkbox\" name=\"auto_approve_edits\" ${checked_attr(session.auto_approve_edits)} hx-post=\"/sessions/${safe_id}/toggles\" hx-target=\"#center-stage\"> Auto-approve edits</label>")
     out.push("<label class=\"toggle\"><input type=\"checkbox\" name=\"auto_approve_shell\" ${checked_attr(session.auto_approve_shell)} hx-post=\"/sessions/${safe_id}/toggles\" hx-target=\"#center-stage\"> Auto-approve shell</label>")
     out.push("</div>")
@@ -774,12 +810,43 @@ pub fn render_memory_drawer(message_id: str, offset: u64) -> str needs { sql.Db 
 // Modals
 // ---------------------------------------------------------------------------
 
+priv fn render_settings_header(active_tab: str) -> str {
+    let providers_class: str = if active_tab == "providers" {
+        "button button-small button-primary"
+    } else {
+        "button button-small button-secondary"
+    }
+    let models_class: str = if active_tab == "models" {
+        "button button-small button-primary"
+    } else {
+        "button button-small button-secondary"
+    }
+    let out: str = ""
+    out.push("<div class=\"modal-header\">")
+    out.push("<h2 class=\"modal-title\">Settings</h2>")
+    out.push("<div class=\"card-actions\">")
+    out.push("<button type=\"button\" class=\"${providers_class}\" hx-get=\"/settings?tab=providers\" hx-target=\"#modal-root\">Providers</button>")
+    out.push("<button type=\"button\" class=\"${models_class}\" hx-get=\"/settings?tab=models\" hx-target=\"#modal-root\">Models</button>")
+    out.push("<button type=\"button\" class=\"icon-button\" onclick=\"document.getElementById('modal-root').innerHTML=''\">×</button>")
+    out.push("</div>")
+    out.push("</div>")
+    out
+}
+
 pub fn render_settings_modal() -> str needs { sql.Db } fails { sql.Error } {
+    render_settings_modal_tab("providers")?
+}
+
+pub fn render_settings_modal_tab(active_tab: str) -> str needs { sql.Db } fails { sql.Error } {
+    if active_tab == "models" {
+        return render_settings_models_modal()?
+    }
+
     let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
     let out: str = ""
     out.push("<div class=\"modal-overlay\">")
     out.push("<div class=\"modal-card\">")
-    out.push("<div class=\"modal-header\"><h2 class=\"modal-title\">Settings</h2><button type=\"button\" class=\"icon-button\" onclick=\"document.getElementById('modal-root').innerHTML=''\">×</button></div>")
+    out.push(render_settings_header("providers"))
     out.push("<div class=\"modal-body\">")
     out.push("<div class=\"rail-section-title\">Providers</div>")
     if providers.is_empty() {
@@ -787,14 +854,15 @@ pub fn render_settings_modal() -> str needs { sql.Db } fails { sql.Error } {
     } else {
         out.push("<ul class=\"rail-list\">")
         for p in providers {
+            let safe_id: str = blood_vibe.escape_html(p.id)
             let safe_name: str = blood_vibe.escape_html(p.name)
             let safe_url: str = blood_vibe.escape_html(p.base_url)
-            let safe_model: str = blood_vibe.escape_html(p.default_model)
             let masked: str = blood_vibe.escape_html(mask_api_key(p.api_key))
             out.push("<li class=\"rail-list-item\">")
             out.push("<span class=\"project-pill\">${safe_name}</span> ")
             out.push("<span class=\"muted monospace\">${safe_url}</span>")
-            out.push("<div class=\"muted\">key: ${masked} · model: ${safe_model}</div>")
+            out.push("<div class=\"muted\">key: ${masked}</div>")
+            out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/providers/${safe_id}/delete\" hx-target=\"#modal-root\">Delete</button>")
             out.push("</li>")
         }
         out.push("</ul>")
@@ -819,24 +887,83 @@ pub fn render_settings_modal() -> str needs { sql.Db } fails { sql.Error } {
     out
 }
 
+pub fn render_settings_models_modal() -> str needs { sql.Db } fails { sql.Error } {
+    let models: Vec<blood_vibe.store.ModelEntry> = blood_vibe.store.list_models()?
+    let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
+    let roles: Vec<blood_vibe.store.ModelRole> = blood_vibe.store.list_model_roles()?
+    let out: str = ""
+    out.push("<div class=\"modal-overlay\">")
+    out.push("<div class=\"modal-card\">")
+    out.push(render_settings_header("models"))
+    out.push("<div class=\"modal-body\">")
+
+    out.push("<div class=\"rail-section-title\">Role Assignments</div>")
+    for role in ["chat", "compaction", "summarization", "session_title"] {
+        let safe_role: str = blood_vibe.escape_html(role)
+        let safe_label: str = blood_vibe.escape_html(model_role_label(role))
+        out.push("<form hx-post=\"/settings/roles\" hx-target=\"#modal-root\">")
+        out.push("<input type=\"hidden\" name=\"role\" value=\"${safe_role}\">")
+        out.push("<div class=\"field\"><label class=\"field-label\">${safe_label}</label>")
+        out.push("<select class=\"select\" name=\"model_ref\">")
+        for m in models {
+            let model_ref: str = "${m.provider_id}::${m.model_id}"
+            let safe_ref: str = blood_vibe.escape_html(model_ref)
+            let provider_name: str = provider_display_name(providers, m.provider_id)
+            let option_label: str = blood_vibe.escape_html("${provider_name} / ${m.model_id}")
+            let selected: str = if model_role_matches(roles, role, m.provider_id, m.model_id) {
+                "selected".clone()
+            } else {
+                "".clone()
+            }
+            out.push("<option value=\"${safe_ref}\" ${selected}>${option_label}</option>")
+        }
+        out.push("</select>")
+        out.push("<button type=\"submit\" class=\"button button-small button-primary\">Save</button>")
+        out.push("</div>")
+        out.push("</form>")
+    }
+
+    out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Registered Models</div>")
+    if models.is_empty() {
+        out.push("<p class=\"empty-state\">No models registered. Add a provider, then register a model.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for m in models {
+            let safe_id: str = blood_vibe.escape_html(m.id)
+            let safe_model_id: str = blood_vibe.escape_html(m.model_id)
+            let provider_name: str = blood_vibe.escape_html(provider_display_name(providers, m.provider_id))
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<span class=\"badge project-pill\">${provider_name}</span> ")
+            out.push("<span class=\"monospace\">${safe_model_id}</span>")
+            if !m.label.is_empty() {
+                out.push("<span class=\"muted\">${blood_vibe.escape_html(m.label)}</span>")
+            }
+            out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/models/${safe_id}/delete\" hx-target=\"#modal-root\">Delete</button>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+    out.push("<button type=\"button\" class=\"button button-primary\" hx-get=\"/settings/models/new\" hx-target=\"#model-form-slot\" hx-swap=\"innerHTML\">+ Add Model</button>")
+    out.push("<div id=\"model-form-slot\"></div>")
+    out.push("</div>")
+    out.push("</div>")
+    out.push("</div>")
+    out
+}
+
 pub fn render_provider_form(preset_id: str) -> str {
     let maybe_preset: Option<blood_vibe.providers_catalog.UpstreamProvider> =
         blood_vibe.providers_catalog.find_upstream_provider(preset_id)
     let name_val: str = ""
     let url_val: str = ""
-    let model_val: str = ""
     let env_hint: str = ""
-    let models: Vec<str> = Vec.new()
     if maybe_preset is .Some(p) {
         name_val = p.name.clone()
         url_val = p.base_url.clone()
-        model_val = p.default_model.clone()
         env_hint = p.env_var.clone()
-        models = p.models.clone()
     }
     let safe_name: str = blood_vibe.escape_html(name_val)
     let safe_url: str = blood_vibe.escape_html(url_val)
-    let safe_model: str = blood_vibe.escape_html(model_val)
     let key_placeholder: str = if env_hint.is_empty() {
         "sk-... (optional for local providers)"
     } else {
@@ -848,17 +975,35 @@ pub fn render_provider_form(preset_id: str) -> str {
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-name\">Name</label><input class=\"input\" id=\"provider-name\" name=\"name\" value=\"${safe_name}\" placeholder=\"OpenRouter\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-url\">Base URL</label><input class=\"input\" id=\"provider-url\" name=\"base_url\" value=\"${safe_url}\" placeholder=\"https://openrouter.ai/api/v1\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-key\">API Key</label><input class=\"input\" id=\"provider-key\" name=\"api_key\" type=\"password\" placeholder=\"${key_placeholder}\"></div>")
-    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-model\">Default Model</label><input class=\"input\" id=\"provider-model\" name=\"default_model\" list=\"provider-models-list\" value=\"${safe_model}\" placeholder=\"deepseek/deepseek-v4.1-flash\">")
-    if !models.is_empty() {
-        out.push("<datalist id=\"provider-models-list\">")
-        for m in models {
-            let safe_m: str = blood_vibe.escape_html(m)
-            out.push("<option value=\"${safe_m}\"></option>")
-        }
-        out.push("</datalist>")
-    }
-    out.push("</div>")
     out.push("<div class=\"modal-footer\"><button type=\"button\" class=\"button button-ghost\" onclick=\"document.getElementById('provider-form-slot').innerHTML=''\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Provider</button></div>")
+    out.push("</form>")
+    out
+}
+
+pub fn render_model_form() -> str needs { sql.Db } fails { sql.Error } {
+    let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
+    let out: str = ""
+    out.push("<div class=\"rail-section-title\" style=\"margin-top:0.75rem\">Register Model</div>")
+    out.push("<form hx-post=\"/models\" hx-target=\"#modal-root\">")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"model-provider\">Provider</label>")
+    out.push("<select class=\"select\" id=\"model-provider\" name=\"provider_id\">")
+    for provider in providers {
+        let safe_id: str = blood_vibe.escape_html(provider.id)
+        let safe_name: str = blood_vibe.escape_html(provider.name)
+        out.push("<option value=\"${safe_id}\">${safe_name}</option>")
+    }
+    out.push("</select></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"model-id\">Model ID</label><input class=\"input\" id=\"model-id\" name=\"model_id\" list=\"upstream-models-datalist\" placeholder=\"openai/gpt-4o-mini\">")
+    out.push("<datalist id=\"upstream-models-datalist\">")
+    for upstream in blood_vibe.providers_catalog.upstream_providers() {
+        for model_id in upstream.models {
+            let safe_model_id: str = blood_vibe.escape_html(model_id)
+            out.push("<option value=\"${safe_model_id}\"></option>")
+        }
+    }
+    out.push("</datalist></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"model-label\">Label (optional)</label><input class=\"input\" id=\"model-label\" name=\"label\" placeholder=\"Fast chat model\"></div>")
+    out.push("<div class=\"modal-footer\"><button type=\"button\" class=\"button button-ghost\" onclick=\"document.getElementById('model-form-slot').innerHTML=''\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Model</button></div>")
     out.push("</form>")
     out
 }

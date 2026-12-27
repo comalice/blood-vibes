@@ -41,6 +41,13 @@ priv const STOP_SESSION: u32 = 32u32
 priv const GENERAL_CHAT: u32 = 33u32
 priv const STOP_GENERAL_CHAT: u32 = 34u32
 priv const NEW_PROVIDER_FORM: u32 = 35u32
+priv const DELETE_PROVIDER: u32 = 36u32
+priv const NEW_MODEL_FORM: u32 = 37u32
+priv const CREATE_MODEL: u32 = 38u32
+priv const DELETE_MODEL: u32 = 39u32
+priv const SET_MODEL_ROLE: u32 = 40u32
+priv const SESSION_MODEL: u32 = 41u32
+priv const SESSION_AUTOTITLE: u32 = 42u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
@@ -111,23 +118,103 @@ priv fn session_response(session_id: str) -> http.Response needs { sql.Db } fail
     ok_html(blood_vibe.ui.render_session_stage(session_id)?)
 }
 
-priv fn provider_for_session(session: blood_vibe.store.Session) -> Option<blood_vibe.store.Provider>
+priv struct ModelSelection {
+    provider: blood_vibe.store.Provider
+    model: str
+}
+
+priv fn selection_for_model(provider_id: str, model_id: str) -> Option<ModelSelection>
     needs { sql.Db }
     fails { sql.Error }
 {
-    if !session.provider_id.is_empty() {
-        let configured: Option<blood_vibe.store.Provider> = blood_vibe.store.get_provider(session.provider_id.clone())?
-        if configured is .Some(provider) && !provider.base_url.is_empty() {
-            return .Some(provider.clone())
+    if provider_id.is_empty() || model_id.is_empty() {
+        return .None
+    }
+    let found: Option<blood_vibe.store.Provider> = blood_vibe.store.get_provider(provider_id)?
+    match found {
+        .Some(provider) => .Some(ModelSelection {
+            provider: provider.clone(),
+            model: model_id.clone(),
+        }),
+        .None => .None,
+    }
+}
+
+priv fn selection_for_role(role: str) -> Option<ModelSelection>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let found: Option<blood_vibe.store.ModelRole> = blood_vibe.store.get_model_role(role)?
+    match found {
+        .Some(assigned) => selection_for_model(assigned.provider_id.clone(), assigned.model_id.clone())?,
+        .None => .None,
+    }
+}
+
+priv fn resolve_chat_model(session: blood_vibe.store.Session) -> Option<ModelSelection>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    if !session.provider_id.is_empty() && !session.model.is_empty() {
+        let own: Option<ModelSelection> = selection_for_model(session.provider_id.clone(), session.model.clone())?
+        if own.is_some() {
+            return own
         }
     }
+
+    let chat_role: Option<ModelSelection> = selection_for_role("chat")?
+    if chat_role.is_some() {
+        return chat_role
+    }
+
+    let models: Vec<blood_vibe.store.ModelEntry> = blood_vibe.store.list_models()?
+    if !models.is_empty() {
+        let first: blood_vibe.store.ModelEntry = models[0].clone()
+        let registered: Option<ModelSelection> = selection_for_model(first.provider_id.clone(), first.model_id.clone())?
+        if registered.is_some() {
+            return registered
+        }
+    }
+
     let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
     for provider in providers {
-        if !provider.base_url.is_empty() {
-            return .Some(provider.clone())
+        if !provider.default_model.is_empty() {
+            return .Some(ModelSelection {
+                provider: provider.clone(),
+                model: provider.default_model.clone(),
+            })
         }
     }
     .None
+}
+
+priv fn resolve_title_model(session: blood_vibe.store.Session) -> Option<ModelSelection>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    for role in ["session_title", "summarization", "chat"] {
+        let selected: Option<ModelSelection> = selection_for_role(role)?
+        if selected.is_some() {
+            return selected
+        }
+    }
+    if !session.provider_id.is_empty() && !session.model.is_empty() {
+        return selection_for_model(session.provider_id.clone(), session.model.clone())?
+    }
+    .None
+}
+
+priv fn parse_model_ref(model_ref: str) -> (str, str) {
+    try {
+        let at: u64 = model_ref.find("::")?
+        (model_ref[0..at].clone(), model_ref[at + 2u64..model_ref.len()].clone())
+    } catch {
+        _ => ("", ""),
+    }
+}
+
+priv fn valid_model_role(role: str) -> bool {
+    role == "chat" || role == "compaction" || role == "summarization" || role == "session_title"
 }
 
 priv fn chat(
@@ -157,25 +244,21 @@ priv fn chat(
     )?
     let _ = blood_vibe.store.touch_session(session.id.clone(), now_ms)?
 
-    let provider: Option<blood_vibe.store.Provider> = provider_for_session(session.clone())?
-    let .Some(provider) = provider else {
+    let selection: Option<ModelSelection> = resolve_chat_model(session.clone())?
+    let .Some(selection) = selection else {
         record_message(
             new_id("message-assistant", now_ns + 1),
             session.id.clone(),
             "assistant",
-            "No LLM provider is configured. Add an OpenRouter or Ollama provider in Settings, then send your message again.",
+            "No LLM model is configured. Add a provider and register a model in Settings → Models, then send your message again.",
             "",
             "",
             now_ms + 1,
         )?
         return session_response(session.id.clone())?
     }
-
-    let model: str = if session.model.is_empty() {
-        provider.default_model.clone()
-    } else {
-        session.model.clone()
-    }
+    let provider: blood_vibe.store.Provider = selection.provider.clone()
+    let model: str = selection.model.clone()
     let messages: Vec<blood_vibe.llm.ChatMsg> = blood_vibe.agent.build_session_messages(
         session.id.clone(),
         "You are blood-vibe, a careful coding agent. Use the available tools when they help answer the user.",
@@ -274,6 +357,50 @@ priv fn resolve_approval(
     } else {
         session_response(session_id)?
     }
+}
+
+priv fn autotitle_session(session_id: str, now_ms: i64) -> http.Response
+    needs { sql.Db, http.Client }
+    fails { sql.Error }
+{
+    let found: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id.clone())?
+    let .Some(session) = found else {
+        return http.Response.status(404u16)
+    }
+    let selection: Option<ModelSelection> = resolve_title_model(session.clone())?
+    let .Some(selection) = selection else {
+        return session_response(session.id.clone())?
+    }
+
+    let stored_messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session(session.id.clone())?
+    let transcript: str = ""
+    for message in stored_messages {
+        transcript.push("${message.role}: ${message.content}\n")
+    }
+    let prompt: str = "Write a 3-6 word title for this coding session. Reply with only the title.\n\n${transcript}"
+    let messages: Vec<blood_vibe.llm.ChatMsg> = [blood_vibe.llm.ChatMsg {
+        role: "user",
+        content: prompt,
+        tool_call_id: "",
+        tool_calls: [],
+    }]
+    let response: blood_vibe.llm.ChatResponse = try {
+        blood_vibe.llm.chat_complete(
+            selection.provider.base_url.clone(),
+            selection.provider.api_key.clone(),
+            selection.model.clone(),
+            messages,
+            [],
+        )?
+    } catch {
+        _ => return session_response(session.id.clone())?,
+    }
+
+    let title: str = response.content.trim().clone()
+    if !title.is_empty() {
+        let _ = blood_vibe.store.update_session_title(session.id.clone(), title, now_ms)?
+    }
+    session_response(session.id.clone())?
 }
 
 priv fn update_session_toggles(req: http.Request, session_id: str) -> http.Response
@@ -465,7 +592,14 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             let _ = blood_vibe.store.create_project(project)?
             ok_html(blood_vibe.ui.render_rail_projects()?)
         }
-        SETTINGS => ok_html(blood_vibe.ui.render_settings_modal()?),
+        SETTINGS => {
+            let query: Map<str, str> = request_query(req)?
+            if form_value(query, "tab") == "models" {
+                ok_html(blood_vibe.ui.render_settings_models_modal()?)
+            } else {
+                ok_html(blood_vibe.ui.render_settings_modal()?)
+            }
+        }
         CREATE_PROVIDER => {
             let form: Map<str, str> = request_form(req)?
             let provider: blood_vibe.store.Provider = blood_vibe.store.Provider {
@@ -473,11 +607,53 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
                 name: form_value(form, "name"),
                 base_url: form_value(form, "base_url"),
                 api_key: form_value(form, "api_key"),
-                default_model: form_value(form, "default_model"),
+                default_model: "",
                 created_at: now_ms,
             }
             let _ = blood_vibe.store.create_provider(provider)?
             ok_html(blood_vibe.ui.render_settings_modal()?)
+        }
+        DELETE_PROVIDER => {
+            let _ = blood_vibe.store.delete_provider(req.param(0u64) ?? "")?
+            ok_html(blood_vibe.ui.render_settings_modal()?)
+        }
+        NEW_MODEL_FORM => ok_html(blood_vibe.ui.render_model_form()?),
+        CREATE_MODEL => {
+            let form: Map<str, str> = request_form(req)?
+            let provider_id: str = form_value(form, "provider_id")
+            let model_id: str = form_value(form, "model_id")
+            if provider_id.is_empty() || model_id.is_empty() {
+                return http.Response.status(400u16)
+            }
+            let model: blood_vibe.store.ModelEntry = blood_vibe.store.ModelEntry {
+                id: new_id("model", now_ns),
+                provider_id,
+                model_id,
+                label: form_value(form, "label"),
+                created_at: now_ms,
+            }
+            let _ = blood_vibe.store.create_model(model)?
+            ok_html(blood_vibe.ui.render_settings_models_modal()?)
+        }
+        DELETE_MODEL => {
+            let _ = blood_vibe.store.delete_model(req.param(0u64) ?? "")?
+            ok_html(blood_vibe.ui.render_settings_models_modal()?)
+        }
+        SET_MODEL_ROLE => {
+            let form: Map<str, str> = request_form(req)?
+            let role: str = form_value(form, "role")
+            let (provider_id, model_id) = parse_model_ref(form_value(form, "model_ref"))
+            if !valid_model_role(role) || provider_id.is_empty() || model_id.is_empty() {
+                return http.Response.status(400u16)
+            }
+            let assigned: blood_vibe.store.ModelRole = blood_vibe.store.ModelRole {
+                role,
+                provider_id,
+                model_id,
+                updated_at: now_ms,
+            }
+            let _ = blood_vibe.store.upsert_model_role(assigned)?
+            ok_html(blood_vibe.ui.render_settings_models_modal()?)
         }
         NEW_SESSION => {
             let form: Map<str, str> = request_form(req)?
@@ -490,8 +666,6 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             if !project_id.is_empty() && project is .None {
                 return http.Response.status(404u16)
             }
-            let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
-            let first_provider: Option<blood_vibe.store.Provider> = providers.get_cloned(0u64)
             let provider_id: str = match project.clone() {
                 .Some(p) => p.default_provider_id.clone(),
                 .None => "".clone(),
@@ -499,17 +673,6 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             let model: str = match project.clone() {
                 .Some(p) => p.default_model.clone(),
                 .None => "".clone(),
-            }
-            if provider_id.is_empty() && first_provider is .Some(p) {
-                provider_id = p.id.clone()
-                if model.is_empty() {
-                    model = p.default_model.clone()
-                }
-            } else if model.is_empty() && !provider_id.is_empty() {
-                let configured: Option<blood_vibe.store.Provider> = blood_vibe.store.get_provider(provider_id.clone())?
-                if configured is .Some(p) {
-                    model = p.default_model.clone()
-                }
             }
             let title: str = form_value(form, "title")
             let session_title: str = if !title.is_empty() {
@@ -531,6 +694,13 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
                 created_at: now_ms,
                 updated_at: now_ms,
             }
+            let selection: Option<ModelSelection> = resolve_chat_model(session.clone())?
+            session.provider_id = ""
+            session.model = ""
+            if selection is .Some(selected) {
+                session.provider_id = selected.provider.id.clone()
+                session.model = selected.model.clone()
+            }
             let _ = blood_vibe.store.create_session(session.clone())?
             if !project_id.is_empty() {
                 let _ = blood_vibe.store.touch_project_opened(project_id, now_ms)?
@@ -539,6 +709,20 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         }
         GET_SESSION => session_response(req.param(0u64) ?? "")?,
         SESSION_TOGGLES => update_session_toggles(req, req.param(0u64) ?? "")?,
+        SESSION_MODEL => {
+            let session_id: str = req.param(0u64) ?? ""
+            let form: Map<str, str> = request_form(req)?
+            let (provider_id, model_id) = parse_model_ref(form_value(form, "model_ref"))
+            if provider_id.is_empty() || model_id.is_empty() {
+                return http.Response.status(400u16)
+            }
+            let updated: i64 = blood_vibe.store.update_session_model(session_id.clone(), provider_id, model_id, now_ms)?
+            if updated == 0i64 {
+                return http.Response.status(404u16)
+            }
+            session_response(session_id)?
+        }
+        SESSION_AUTOTITLE => autotitle_session(req.param(0u64) ?? "", now_ms)?,
         SESSION_CHAT => chat(req, req.param(0u64) ?? "", now_ns, now_ms)?,
         APPROVE => resolve_approval(req, req.param(0u64) ?? "", true, now_ms)?,
         REJECT => resolve_approval(req, req.param(0u64) ?? "", false, now_ms)?,
@@ -611,9 +795,17 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
         b.add(http.Method.Post, "/projects", CREATE_PROJECT)?
         b.add(http.Method.Get, "/settings", SETTINGS)?
         b.add(http.Method.Post, "/providers", CREATE_PROVIDER)?
+        b.add(http.Method.Post, "/providers/{id}/delete", DELETE_PROVIDER)?
+        b.add(http.Method.Get, "/settings/providers/new", NEW_PROVIDER_FORM)?
+        b.add(http.Method.Get, "/settings/models/new", NEW_MODEL_FORM)?
+        b.add(http.Method.Post, "/models", CREATE_MODEL)?
+        b.add(http.Method.Post, "/models/{id}/delete", DELETE_MODEL)?
+        b.add(http.Method.Post, "/settings/roles", SET_MODEL_ROLE)?
         b.add(http.Method.Post, "/sessions/new", NEW_SESSION)?
         b.add(http.Method.Get, "/sessions/{id}", GET_SESSION)?
         b.add(http.Method.Post, "/sessions/{id}/toggles", SESSION_TOGGLES)?
+        b.add(http.Method.Post, "/sessions/{id}/model", SESSION_MODEL)?
+        b.add(http.Method.Post, "/sessions/{id}/autotitle", SESSION_AUTOTITLE)?
         b.add(http.Method.Post, "/sessions/{id}/chat", SESSION_CHAT)?
         b.add(http.Method.Post, "/approvals/{id}/approve", APPROVE)?
         b.add(http.Method.Post, "/approvals/{id}/reject", REJECT)?
@@ -634,7 +826,6 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
         b.add(http.Method.Post, "/sessions/{id}/stop", STOP_SESSION)?
         b.add(http.Method.Post, "/chat", GENERAL_CHAT)?
         b.add(http.Method.Post, "/chat/stop", STOP_GENERAL_CHAT)?
-        b.add(http.Method.Get, "/settings/providers/new", NEW_PROVIDER_FORM)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
