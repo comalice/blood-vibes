@@ -61,6 +61,10 @@ priv const PROJECT_UNARCHIVE: u32 = 52u32
 priv const PROJECT_DELETE: u32 = 53u32
 priv const MOVE_PROJECT_MODAL: u32 = 54u32
 priv const MOVE_PROJECT: u32 = 55u32
+priv const SAVE_GENERAL_SETTINGS: u32 = 56u32
+priv const CREATE_SKILL: u32 = 57u32
+priv const TOGGLE_SKILL: u32 = 58u32
+priv const DELETE_SKILL: u32 = 59u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
@@ -352,11 +356,27 @@ priv fn chat(
     } else {
         blood_vibe.store.get_project(session.project_id.clone())?
     }
+    let project_root: str = match project.clone() {
+        .Some(p) => p.root_path.clone(),
+        .None => "".clone(),
+    }
+    let active_skills: Vec<blood_vibe.skills.LoadedSkill> = blood_vibe.skills.resolve_skills(
+        "",
+        session.project_id.clone(),
+        project_root,
+        [],
+    )
+    let skills_prompt: str = blood_vibe.skills.format_skills_prompt(active_skills)
+    let system_prompt: str = "You are blood-vibe, a careful coding agent. Use the available tools when they help answer the user."
+    if !skills_prompt.is_empty() {
+        system_prompt.push("\n\n")
+        system_prompt.push(skills_prompt)
+    }
     let paused: bool = false
     for round in 0..4u64 {
         let messages: Vec<blood_vibe.llm.ChatMsg> = blood_vibe.agent.build_session_messages(
             session.id.clone(),
-            "You are blood-vibe, a careful coding agent. Use the available tools when they help answer the user.",
+            system_prompt.clone(),
         )?
         let response: blood_vibe.llm.ChatResponse = try {
             blood_vibe.llm.chat_complete(
@@ -689,7 +709,10 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
                 form_value(query, "all_projects") != "",
             )?)
         }
-        ADD_PROJECT_MODAL => ok_html(blood_vibe.ui.render_add_project_modal()),
+        ADD_PROJECT_MODAL => {
+            let default_dir: str = (blood_vibe.store.get_app_setting("default_projects_dir")?) ?? ""
+            ok_html(blood_vibe.ui.render_add_project_modal_with_default(default_dir))
+        }
         CREATE_PROJECT => {
             let form: Map<str, str> = request_form(req)?
             let shell: str = form_value(form, "default_shell")
@@ -714,12 +737,58 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         }
         SETTINGS => {
             let query: Map<str, str> = request_query(req)?
-            if form_value(query, "tab") == "models" {
+            let tab: str = form_value(query, "tab")
+            if tab == "general" {
+                ok_html(blood_vibe.ui.render_settings_general_modal()?)
+            } else if tab == "models" {
                 ensure_upstream_models_seeded(now_ms)?
                 ok_html(blood_vibe.ui.render_settings_models_modal()?)
+            } else if tab == "skills" {
+                ok_html(blood_vibe.ui.render_settings_skills_modal()?)
             } else {
                 ok_html(blood_vibe.ui.render_settings_modal()?)
             }
+        }
+        SAVE_GENERAL_SETTINGS => {
+            let form: Map<str, str> = request_form(req)?
+            let default_dir: str = form_value(form, "default_projects_dir").trim()
+            let _ = blood_vibe.store.set_app_setting("default_projects_dir", default_dir, now_ms)?
+            ok_html(blood_vibe.ui.render_settings_general_modal()?)
+        }
+        CREATE_SKILL => {
+            let form: Map<str, str> = request_form(req)?
+            let scope_id: str = form_value(form, "scope_id")
+            let skill: blood_vibe.store.Skill = blood_vibe.store.Skill {
+                id: new_id("skill", now_ns),
+                scope: form_value(form, "scope"),
+                scope_id: scope_id.clone(),
+                name: form_value(form, "name"),
+                description: form_value(form, "description"),
+                body: form_value(form, "body"),
+                enabled: 1i64,
+                created_at: now_ms,
+                updated_at: now_ms,
+            }
+            let _ = blood_vibe.store.create_skill(skill)?
+            if form_value(form, "return_to") == "project" {
+                ok_html(blood_vibe.ui.render_project_settings_modal(scope_id)?)
+            } else {
+                ok_html(blood_vibe.ui.render_settings_skills_modal()?)
+            }
+        }
+        TOGGLE_SKILL => {
+            let skill_id: str = req.param(0u64) ?? ""
+            let found: Option<blood_vibe.store.Skill> = blood_vibe.store.get_skill(skill_id.clone())?
+            let .Some(skill) = found else {
+                return http.Response.status(404u16)
+            }
+            let enabled: i64 = if skill.enabled == 1i64 { 0i64 } else { 1i64 }
+            let _ = blood_vibe.store.set_skill_enabled(skill_id, enabled, now_ms)?
+            ok_html(blood_vibe.ui.render_settings_skills_modal()?)
+        }
+        DELETE_SKILL => {
+            let _ = blood_vibe.store.delete_skill(req.param(0u64) ?? "")?
+            ok_html(blood_vibe.ui.render_settings_skills_modal()?)
         }
         CREATE_PROVIDER => {
             let form: Map<str, str> = request_form(req)?
@@ -1041,6 +1110,10 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
         b.add(http.Method.Post, "/projects/{id}/unarchive", PROJECT_UNARCHIVE)?
         b.add(http.Method.Post, "/projects/{id}/delete", PROJECT_DELETE)?
         b.add(http.Method.Get, "/settings", SETTINGS)?
+        b.add(http.Method.Post, "/settings/general", SAVE_GENERAL_SETTINGS)?
+        b.add(http.Method.Post, "/skills", CREATE_SKILL)?
+        b.add(http.Method.Post, "/skills/{id}/toggle", TOGGLE_SKILL)?
+        b.add(http.Method.Post, "/skills/{id}/delete", DELETE_SKILL)?
         b.add(http.Method.Post, "/providers", CREATE_PROVIDER)?
         b.add(http.Method.Post, "/providers/{id}/delete", DELETE_PROVIDER)?
         b.add(http.Method.Get, "/settings/providers/new", NEW_PROVIDER_FORM)?

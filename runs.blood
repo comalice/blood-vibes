@@ -318,6 +318,7 @@ pub struct WorkflowStateDef {
     pub on_fail: str = ""
     pub on_approve: str = ""
     pub on_reject: str = ""
+    pub skills: Vec<str> = []
 }
 
 @derive(std.Json)

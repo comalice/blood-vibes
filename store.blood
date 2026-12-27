@@ -150,6 +150,29 @@ pub struct ModelRole {
     pub updated_at: i64
 }
 
+/// A single key/value App-wide setting, stored as text under a TEXT primary key.
+@derive(Eq, Show, sql.Row)
+pub struct AppSetting {
+    pub key: str
+    pub value: str
+    pub updated_at: i64
+}
+
+/// A scoped skill definition: `scope` is `global`, `project`, or `workflow`,
+/// and `scope_id` narrows it to one project or workflow. `enabled` is 0/1.
+@derive(Eq, Show, sql.Row)
+pub struct Skill {
+    pub id: str
+    pub scope: str
+    pub scope_id: str
+    pub name: str
+    pub description: str
+    pub body: str
+    pub enabled: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
 // ---------------------------------------------------------------------------
 // Schema
 // ---------------------------------------------------------------------------
@@ -282,6 +305,25 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
             updated_at INTEGER NOT NULL DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS skills (
+            id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL DEFAULT 'global',
+            scope_id TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_skills_scope ON skills(scope, scope_id);
         CREATE INDEX IF NOT EXISTS idx_models_provider ON models(provider_id);
         CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
         CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
@@ -992,6 +1034,64 @@ pub fn list_model_roles() -> Vec<ModelRole> needs { sql.Db } fails { sql.Error }
 
 pub fn delete_model_role(role: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.exec("DELETE FROM model_roles WHERE role = ?", [sql.text(role)])?
+}
+
+// ---------------------------------------------------------------------------
+// App settings
+// ---------------------------------------------------------------------------
+
+pub fn get_app_setting(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT value FROM app_settings WHERE key = ?", [sql.text(key)])?
+}
+
+pub fn set_app_setting(key: str, value: str, updated_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO app_settings(key, value, updated_at) VALUES(?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        [sql.text(key), sql.text(value), sql.int(updated_at)],
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Skills
+// ---------------------------------------------------------------------------
+
+pub fn create_skill(s: Skill) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO skills(id, scope, scope_id, name, description, body, enabled, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(s.id), sql.text(s.scope), sql.text(s.scope_id), sql.text(s.name), sql.text(s.description), sql.text(s.body), sql.int(s.enabled), sql.int(s.created_at), sql.int(s.updated_at)],
+    )?
+}
+
+pub fn get_skill(id: str) -> Option<Skill> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Skill>(
+        "SELECT id, scope, scope_id, name, description, body, enabled, created_at, updated_at FROM skills WHERE id = ?",
+        [sql.text(id)],
+    )?
+}
+
+pub fn list_skills() -> Vec<Skill> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Skill>(
+        "SELECT id, scope, scope_id, name, description, body, enabled, created_at, updated_at FROM skills ORDER BY created_at ASC, id ASC",
+        [],
+    )?
+}
+
+pub fn list_skills_by_scope(scope: str, scope_id: str) -> Vec<Skill> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Skill>(
+        "SELECT id, scope, scope_id, name, description, body, enabled, created_at, updated_at FROM skills WHERE scope = ? AND scope_id = ? ORDER BY created_at ASC, id ASC",
+        [sql.text(scope), sql.text(scope_id)],
+    )?
+}
+
+pub fn set_skill_enabled(id: str, enabled: i64, updated_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE skills SET enabled = ?, updated_at = ? WHERE id = ?",
+        [sql.int(enabled), sql.int(updated_at), sql.text(id)],
+    )?
+}
+
+pub fn delete_skill(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM skills WHERE id = ?", [sql.text(id)])?
 }
 
 // ---------------------------------------------------------------------------

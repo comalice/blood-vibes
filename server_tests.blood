@@ -6,6 +6,15 @@ priv fn response_text(response: http.Response) -> str {
     std.bytes.to_str(response.body.as_bytes()) ?? ""
 }
 
+priv fn client_body_text(move request: http.ClientRequest) -> str {
+    match request.body {
+        http.ClientBody.Empty => "",
+        http.ClientBody.Bytes { data } => std.bytes.to_str(data) ?? "",
+        http.ClientBody.Text { data } => data.clone(),
+        http.ClientBody.Json { data } => data.clone(),
+    }
+}
+
 priv fn seed_project(id: str, name: str) -> blood_vibe.store.Project {
     blood_vibe.store.Project {
         id: id.clone(),
@@ -40,6 +49,20 @@ priv fn seed_session(id: str, project_id: str, title: str) -> blood_vibe.store.S
         model: "provider-model",
         auto_approve_edits: 0i64,
         auto_approve_shell: 0i64,
+        created_at: 1i64,
+        updated_at: 1i64,
+    }
+}
+
+priv fn seed_skill(id: str, scope: str, scope_id: str, name: str, body: str) -> blood_vibe.store.Skill {
+    blood_vibe.store.Skill {
+        id: id.clone(),
+        scope: scope.clone(),
+        scope_id: scope_id.clone(),
+        name: name.clone(),
+        description: "Skill description",
+        body: body.clone(),
+        enabled: 1i64,
         created_at: 1i64,
         updated_at: 1i64,
     }
@@ -459,5 +482,161 @@ test "POST sessions chat replays tool results and stores the final answer" {
         assert messages[1].tool_calls_json.contains("bogus")
         assert messages[2].role == "tool"
         assert messages[2].content.contains("unknown tool")
+    }
+}
+
+test "workflow state skills default to empty and parse when provided" {
+    let without_skills: blood_vibe.runs.WorkflowDef = blood_vibe.runs.parse_workflow_def("""
+        {"id":"wf","name":"Workflow","initial":"one","states":[{"name":"one","kind":"terminal"}]}
+    """)?
+    assert without_skills.states[0].skills.is_empty()
+
+    let with_skills: blood_vibe.runs.WorkflowDef = blood_vibe.runs.parse_workflow_def("""
+        {"id":"wf","name":"Workflow","initial":"one","states":[{"name":"one","kind":"agent","skills":["review","tests"]}]}
+    """)?
+    assert with_skills.states[0].skills == ["review", "tests"]
+}
+
+test "POST settings general saves the trimmed directory and pre-fills Add Project" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let saved: http.Response = http.call(
+            .Post,
+            "/settings/general",
+            "Content-Type: application/x-www-form-urlencoded",
+            "default_projects_dir=%20%2Fwork%2Fprojects%20",
+        )
+        assert saved.status == 200u16
+        assert response_text(saved).contains("name=\"default_projects_dir\" value=\"/work/projects\"")
+        let setting: Option<str> = blood_vibe.store.get_app_setting("default_projects_dir")?
+        assert setting is .Some(value) && value == "/work/projects"
+
+        let general_tab: http.Response = http.call(.Get, "/settings?tab=general")
+        assert general_tab.status == 200u16
+        assert response_text(general_tab).contains("Default Projects Directory")
+
+        let add_project: http.Response = http.call(.Get, "/modals/add-project")
+        assert add_project.status == 200u16
+        assert response_text(add_project).contains("name=\"root_path\" value=\"/work/projects\"")
+    }
+}
+
+test "POST skills creates, toggles, and deletes a scoped skill" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let created: http.Response = http.call(
+            .Post,
+            "/skills",
+            "Content-Type: application/x-www-form-urlencoded",
+            "scope=project&scope_id=project-1&name=Project+Skill&description=Project+guidance&body=Run+tests&return_to=project",
+        )
+        assert created.status == 200u16
+        assert response_text(created).contains("Project Settings")
+        assert response_text(created).contains("Project Skill")
+
+        let skills: Vec<blood_vibe.store.Skill> = blood_vibe.store.list_skills()?
+        assert skills.len() == 1u64
+        assert skills[0].scope == "project"
+        assert skills[0].scope_id == "project-1"
+        assert skills[0].name == "Project Skill"
+        assert skills[0].description == "Project guidance"
+        assert skills[0].body == "Run tests"
+        assert skills[0].enabled == 1i64
+        let skill_id: str = skills[0].id.clone()
+
+        let skills_tab: http.Response = http.call(.Get, "/settings?tab=skills")
+        assert skills_tab.status == 200u16
+        assert response_text(skills_tab).contains("Project Skill")
+        assert response_text(skills_tab).contains("+ Add Skill")
+
+        let disabled: http.Response = http.call(
+            .Post,
+            "/skills/${skill_id}/toggle",
+            "Content-Type: application/x-www-form-urlencoded",
+            "",
+        )
+        assert disabled.status == 200u16
+        assert response_text(disabled).contains("Enable")
+        let after_disable: Option<blood_vibe.store.Skill> = blood_vibe.store.get_skill(skill_id.clone())?
+        assert after_disable is .Some(skill) && skill.enabled == 0i64
+
+        let enabled: http.Response = http.call(
+            .Post,
+            "/skills/${skill_id}/toggle",
+            "Content-Type: application/x-www-form-urlencoded",
+            "",
+        )
+        assert enabled.status == 200u16
+        let after_enable: Option<blood_vibe.store.Skill> = blood_vibe.store.get_skill(skill_id.clone())?
+        assert after_enable is .Some(skill) && skill.enabled == 1i64
+
+        let deleted: http.Response = http.call(
+            .Post,
+            "/skills/${skill_id}/delete",
+            "Content-Type: application/x-www-form-urlencoded",
+            "",
+        )
+        assert deleted.status == 200u16
+        assert response_text(deleted).contains("No skills configured.")
+        assert blood_vibe.store.list_skills()?.is_empty()
+    }
+}
+
+test "POST sessions chat injects resolved project skills into the system prompt" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_provider(seed_provider())?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "project-1", "Alpha chat"))?
+        let _ = blood_vibe.store.create_skill(seed_skill(
+            "skill-1",
+            "project",
+            "project-1",
+            "Project Guidance",
+            "Run the full test suite",
+        ))?
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/chat",
+            "Content-Type: application/x-www-form-urlencoded",
+            "prompt=ping",
+        )
+        assert response.status == 200u16
+        let recorded: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1u64
+        let request_body: str = client_body_text(recorded[0].clone())
+        assert request_body.contains("You are blood-vibe")
+        assert request_body.contains("<skills>")
+        assert request_body.contains("Project Guidance")
+        assert request_body.contains("db:project")
+        assert request_body.contains("Run the full test suite")
     }
 }

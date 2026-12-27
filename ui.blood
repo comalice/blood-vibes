@@ -1085,7 +1085,7 @@ pub fn render_session_settings_modal(session_id: str) -> str needs { sql.Db } fa
     out
 }
 
-pub fn render_project_settings_modal(project_id: str) -> str needs { sql.Db } fails { sql.Error } {
+pub fn render_project_settings_modal(project_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let found: Option<blood_vibe.store.Project> = blood_vibe.store.get_project(project_id)?
     let project: blood_vibe.store.Project = match found {
         .Some(p) => p.clone(),
@@ -1096,6 +1096,9 @@ pub fn render_project_settings_modal(project_id: str) -> str needs { sql.Db } fa
     }
     let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
     let models: Vec<blood_vibe.store.ModelEntry> = blood_vibe.store.list_models()?
+    let project_skills: Vec<blood_vibe.store.Skill> = blood_vibe.store.list_skills_by_scope("project", project.id.clone())?
+    let project_skills_dir: str = std.path.join(std.path.join(project.root_path.clone(), ".agents"), "skills")
+    let disk_skills: Vec<blood_vibe.skills.LoadedSkill> = blood_vibe.skills.load_disk_skills(project_skills_dir, "project")
     let safe_id: str = blood_vibe.escape_html(project.id)
     let safe_name: str = blood_vibe.escape_html(project.name)
     let safe_root: str = blood_vibe.escape_html(project.root_path)
@@ -1119,6 +1122,43 @@ pub fn render_project_settings_modal(project_id: str) -> str needs { sql.Db } fa
     out.push("</div>")
     out.push("<div class=\"modal-footer\"><button type=\"button\" class=\"button button-ghost\" onclick=\"${close_modal}\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Project</button></div>")
     out.push("</form>")
+    out.push("<div class=\"modal-body\">")
+    out.push("<div class=\"rail-section-title\">Project Skills</div>")
+    if project_skills.is_empty() && disk_skills.is_empty() {
+        out.push("<p class=\"empty-state\">No project skills yet.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for skill in project_skills {
+            let safe_name: str = blood_vibe.escape_html(skill.name)
+            let safe_description: str = blood_vibe.escape_html(skill.description)
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<span class=\"badge project-pill\">project</span> ")
+            out.push("<strong>${safe_name}</strong>")
+            out.push("<div class=\"muted\">${safe_description}</div>")
+            out.push("</li>")
+        }
+        for skill in disk_skills {
+            let safe_name: str = blood_vibe.escape_html(skill.name)
+            let safe_description: str = blood_vibe.escape_html(skill.description)
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<span class=\"badge project-pill\">project</span> ")
+            out.push("<strong>${safe_name}</strong><span class=\"muted\"> (disk)</span>")
+            out.push("<div class=\"muted\">${safe_description}</div>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+    out.push("<details><summary class=\"button button-small button-secondary\">Add project skill</summary>")
+    out.push("<form hx-post=\"/skills\" hx-target=\"#modal-root\">")
+    out.push("<input type=\"hidden\" name=\"scope\" value=\"project\">")
+    out.push("<input type=\"hidden\" name=\"scope_id\" value=\"${safe_id}\">")
+    out.push("<input type=\"hidden\" name=\"return_to\" value=\"project\">")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-skill-name\">Name</label><input class=\"input\" id=\"project-skill-name\" name=\"name\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-skill-description\">Description</label><input class=\"input\" id=\"project-skill-description\" name=\"description\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-skill-body\">Body</label><textarea class=\"input\" id=\"project-skill-body\" name=\"body\" rows=\"5\"></textarea></div>")
+    out.push("<button type=\"submit\" class=\"button button-small button-primary\">Add Skill</button>")
+    out.push("</form></details>")
+    out.push("</div>")
     out.push("<div class=\"modal-body\"><div class=\"card-actions\">")
     out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/projects/${safe_id}/${archive_action}\" hx-target=\"#rail-content\" hx-on::after-request=\"${close_modal}\">${archive_label}</button>")
     out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/projects/${safe_id}/delete\" hx-target=\"#rail-content\" hx-on::after-request=\"${close_modal}\">Delete</button>")
@@ -1141,6 +1181,8 @@ pub fn render_move_project_modal(session_id: str) -> str needs { sql.Db } fails 
         }
     }
     let projects: Vec<blood_vibe.store.Project> = blood_vibe.store.list_archived_projects(0i64)?
+    let default_dir: str = (blood_vibe.store.get_app_setting("default_projects_dir")?) ?? ""
+    let safe_default_dir: str = blood_vibe.escape_html(default_dir)
     let safe_id: str = blood_vibe.escape_html(session.id)
     let close_modal: str = "document.getElementById('modal-root').innerHTML=''"
     let close_icon: str = blood_vibe.icon("x")
@@ -1165,7 +1207,7 @@ pub fn render_move_project_modal(session_id: str) -> str needs { sql.Db } fails 
     out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Create new project &amp; move here</div>")
     out.push("<form hx-post=\"/sessions/${safe_id}/move-project\" hx-target=\"#center-stage\" hx-on::after-request=\"${close_modal}\">")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-new-name\">Name</label><input class=\"input\" id=\"move-new-name\" name=\"new_project_name\" placeholder=\"My Project\"></div>")
-    out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-new-root\">Root Path</label><input class=\"input\" id=\"move-new-root\" name=\"new_project_root\" placeholder=\"/home/user/code/my-project\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-new-root\">Root Path</label><input class=\"input\" id=\"move-new-root\" name=\"new_project_root\" value=\"${safe_default_dir}\" placeholder=\"/home/user/code/my-project\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-new-shell\">Default Shell</label><input class=\"input\" id=\"move-new-shell\" name=\"new_project_shell\" value=\"cmd.exe\"></div>")
     out.push("<button type=\"submit\" class=\"button button-primary\">Create &amp; Move</button>")
     out.push("</form>")
@@ -1366,6 +1408,11 @@ pub fn render_memory_drawer(message_id: str, offset: u64) -> str needs { sql.Db 
 // ---------------------------------------------------------------------------
 
 priv fn render_settings_header(active_tab: str) -> str {
+    let general_class: str = if active_tab == "general" {
+        "button button-small button-primary"
+    } else {
+        "button button-small button-secondary"
+    }
     let providers_class: str = if active_tab == "providers" {
         "button button-small button-primary"
     } else {
@@ -1376,13 +1423,20 @@ priv fn render_settings_header(active_tab: str) -> str {
     } else {
         "button button-small button-secondary"
     }
+    let skills_class: str = if active_tab == "skills" {
+        "button button-small button-primary"
+    } else {
+        "button button-small button-secondary"
+    }
     let close_icon: str = blood_vibe.icon("x")
     let out: str = ""
     out.push("<div class=\"modal-header\">")
     out.push("<h2 class=\"modal-title\">Settings</h2>")
     out.push("<div class=\"card-actions\">")
+    out.push("<button type=\"button\" class=\"${general_class}\" hx-get=\"/settings?tab=general\" hx-target=\"#modal-root\">General</button>")
     out.push("<button type=\"button\" class=\"${providers_class}\" hx-get=\"/settings?tab=providers\" hx-target=\"#modal-root\">Providers</button>")
     out.push("<button type=\"button\" class=\"${models_class}\" hx-get=\"/settings?tab=models\" hx-target=\"#modal-root\">Models</button>")
+    out.push("<button type=\"button\" class=\"${skills_class}\" hx-get=\"/settings?tab=skills\" hx-target=\"#modal-root\">Skills</button>")
     out.push("<button type=\"button\" class=\"icon-button\" aria-label=\"Close settings\" onclick=\"document.getElementById('modal-root').innerHTML=''\">${close_icon}</button>")
     out.push("</div>")
     out.push("</div>")
@@ -1438,6 +1492,72 @@ pub fn render_settings_modal_tab(active_tab: str) -> str needs { sql.Db } fails 
     }
     out.push("</div>")
     out.push("<div id=\"provider-form-slot\"></div>")
+    out.push("</div>")
+    out.push("</div>")
+    out.push("</div>")
+    out
+}
+
+pub fn render_settings_general_modal() -> str needs { sql.Db } fails { sql.Error } {
+    let default_dir: str = (blood_vibe.store.get_app_setting("default_projects_dir")?) ?? ""
+    let safe_default_dir: str = blood_vibe.escape_html(default_dir)
+    let out: str = ""
+    out.push("<div class=\"modal-overlay\">")
+    out.push("<div class=\"modal-card\">")
+    out.push(render_settings_header("general"))
+    out.push("<div class=\"modal-body\">")
+    out.push("<div class=\"rail-section-title\">General</div>")
+    out.push("<form hx-post=\"/settings/general\" hx-target=\"#modal-root\">")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"default-projects-dir\">Default Projects Directory</label><input class=\"input\" id=\"default-projects-dir\" name=\"default_projects_dir\" value=\"${safe_default_dir}\" placeholder=\"/home/user/git\"></div>")
+    out.push("<button type=\"submit\" class=\"button button-primary\">Save Settings</button>")
+    out.push("</form>")
+    out.push("</div>")
+    out.push("</div>")
+    out.push("</div>")
+    out
+}
+
+pub fn render_settings_skills_modal() -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let skills: Vec<blood_vibe.store.Skill> = blood_vibe.store.list_skills()?
+    let out: str = ""
+    out.push("<div class=\"modal-overlay\">")
+    out.push("<div class=\"modal-card\">")
+    out.push(render_settings_header("skills"))
+    out.push("<div class=\"modal-body\">")
+    out.push("<div class=\"rail-section-title\">Skills</div>")
+    if skills.is_empty() {
+        out.push("<p class=\"empty-state\">No skills configured.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for skill in skills {
+            let safe_id: str = blood_vibe.escape_html(skill.id)
+            let safe_scope: str = blood_vibe.escape_html(skill.scope)
+            let safe_scope_id: str = blood_vibe.escape_html(skill.scope_id)
+            let safe_name: str = blood_vibe.escape_html(skill.name)
+            let safe_description: str = blood_vibe.escape_html(skill.description)
+            let toggle_label: str = if skill.enabled != 0i64 { "Disable" } else { "Enable" }
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<span class=\"badge project-pill\">${safe_scope}</span> ")
+            out.push("<span class=\"muted monospace\">${safe_scope_id}</span>")
+            out.push("<strong>${safe_name}</strong>")
+            out.push("<div class=\"muted\">${safe_description}</div>")
+            out.push("<div class=\"card-actions\">")
+            out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/skills/${safe_id}/toggle\" hx-target=\"#modal-root\">${toggle_label}</button>")
+            out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/skills/${safe_id}/delete\" hx-target=\"#modal-root\">Delete</button>")
+            out.push("</div>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+    out.push("<details><summary class=\"button button-small button-secondary\">+ Add Skill</summary>")
+    out.push("<form hx-post=\"/skills\" hx-target=\"#modal-root\">")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"skill-scope\">Scope</label><select class=\"select\" id=\"skill-scope\" name=\"scope\"><option value=\"global\">global</option><option value=\"project\">project</option><option value=\"workflow\">workflow</option></select></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"skill-scope-id\">Scope ID (optional)</label><input class=\"input\" id=\"skill-scope-id\" name=\"scope_id\" placeholder=\"Project ID or workflow name\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"skill-name\">Name</label><input class=\"input\" id=\"skill-name\" name=\"name\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"skill-description\">Description</label><input class=\"input\" id=\"skill-description\" name=\"description\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"skill-body\">Body</label><textarea class=\"input\" id=\"skill-body\" name=\"body\" rows=\"6\"></textarea></div>")
+    out.push("<button type=\"submit\" class=\"button button-primary\">Save Skill</button>")
+    out.push("</form></details>")
     out.push("</div>")
     out.push("</div>")
     out.push("</div>")
@@ -1562,8 +1682,13 @@ pub fn render_model_form() -> str needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn render_add_project_modal() -> str {
+    render_add_project_modal_with_default("")
+}
+
+pub fn render_add_project_modal_with_default(default_dir: str) -> str {
     let close_icon: str = blood_vibe.icon("x")
     let plus_icon: str = blood_vibe.icon("plus")
+    let safe_default_dir: str = blood_vibe.escape_html(default_dir)
     """
     <div class="modal-overlay">
         <div class="modal-card">
@@ -1571,7 +1696,7 @@ pub fn render_add_project_modal() -> str {
             <form hx-post="/projects" hx-target="#center-stage" hx-swap="innerHTML" hx-on::after-request="document.getElementById('modal-root').innerHTML=''">
                 <div class="modal-body">
                     <div class="field"><label class="field-label" for="project-name">Name</label><input class="input" id="project-name" name="name" placeholder="My Project"></div>
-                    <div class="field"><label class="field-label" for="project-root">Root Path</label><input class="input" id="project-root" name="root_path" placeholder="/home/user/code/my-project"></div>
+                    <div class="field"><label class="field-label" for="project-root">Root Path</label><input class="input" id="project-root" name="root_path" value="${safe_default_dir}" placeholder="/home/user/code/my-project"></div>
                     <div class="field"><label class="field-label" for="project-shell">Default Shell</label><input class="input" id="project-shell" name="default_shell" value="cmd.exe"></div>
                     <div class="field"><label class="field-label" for="project-model">Default Model</label><input class="input" id="project-model" name="default_model" placeholder="openai/gpt-4o-mini"></div>
                 </div>

@@ -1,0 +1,287 @@
+/// Scoped skill resolution for blood-vibe (Pass 1).
+///
+/// A skill is a named snippet of guidance (a Markdown body plus an optional
+/// description) that is appended to the LLM system prompt. Skills come from
+/// disk (`<global_dir>` and `<project_root>/.agents/skills`) and from the store
+/// (`global`, `project`, and `workflow` scopes). Later, more specific sources
+/// override earlier ones that share the same name.
+namespace blood_vibe.skills;
+
+/// One resolved skill ready to render into a prompt. `source` records where it
+/// came from so the model (and the UI) can tell the layers apart.
+@derive(Eq, Show)
+pub struct LoadedSkill {
+    pub name: str
+    pub description: str
+    pub body: str
+    pub source: str
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+/// Parse a skill document. A leading YAML frontmatter block (`---` ... `---`)
+/// supplies `name` and `description`; everything after the closing delimiter is
+/// the body. Without frontmatter the fallback name and the whole text are used.
+pub fn parse_skill_markdown(fallback_name: str, text: str, source: str) -> LoadedSkill {
+    if !text.starts_with("---\n") {
+        return LoadedSkill {
+            name: fallback_name.clone()
+            description: ""
+            body: text.clone()
+            source: source.clone()
+        }
+    }
+
+    let frontmatter: str = text[4..text.len()].clone()
+    let lines: Vec<str> = frontmatter.lines()
+    let name: str = fallback_name.clone()
+    let description: str = ""
+    let body_lines: Vec<str> = []
+    let reading_headers: bool = true
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = lines.get_cloned(i) ?? ""
+        if reading_headers && line == "---" {
+            reading_headers = false
+        } else if reading_headers {
+            if line.starts_with("name:") {
+                name = line[5..line.len()].trim().clone()
+            } else if line.starts_with("description:") {
+                description = line[12..line.len()].trim().clone()
+            }
+        } else {
+            body_lines.push(line)
+        }
+        i += 1
+    }
+
+    LoadedSkill {
+        name: name
+        description: description
+        body: std.text.join(body_lines, "\n")
+        source: source.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Disk loading
+// ---------------------------------------------------------------------------
+
+/// The file stem for a `.md` file: `alpha.md` -> `alpha`. Anything else is
+/// returned unchanged.
+priv fn file_stem(name: str) -> str {
+    if name.ends_with(".md") && name.len() > 3u64 {
+        return name[0..name.len() - 3u64].clone()
+    }
+    name.clone()
+}
+
+/// Load every skill under `dir`, tolerating a missing or unreadable directory.
+/// Reads both `<dir>/*.md` files and `<dir>/<subdir>/SKILL.md` files. When a
+/// file has no frontmatter, the file stem (or the subdirectory name) is the
+/// fallback name.
+pub fn load_disk_skills(dir: str, source_label: str) -> Vec<LoadedSkill> needs { std.sys.Fs } {
+    let out: Vec<LoadedSkill> = []
+    if dir.is_empty() {
+        return out
+    }
+
+    let present: bool = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        err => return out
+    }
+    if !present {
+        return out
+    }
+
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        err => return out
+    }
+
+    for entry in entries {
+        if entry.kind is .File {
+            if !entry.name.ends_with(".md") {
+                continue
+            }
+            let path: str = std.path.join(dir, entry.name.clone())
+            let text: str = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                err => continue
+            }
+            out.push(parse_skill_markdown(file_stem(entry.name.clone()), text, source_label.clone()))
+        } else if entry.kind is .Dir {
+            let subdir: str = std.path.join(dir, entry.name.clone())
+            let path: str = std.path.join(subdir, "SKILL.md")
+            let exists: bool = try {
+                std.sys.Fs.exists(path.clone())?
+            } catch {
+                err => false
+            }
+            if !exists {
+                continue
+            }
+            let text: str = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                err => continue
+            }
+            out.push(parse_skill_markdown(entry.name.clone(), text, source_label.clone()))
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------
+
+/// Convert a stored row into a loaded skill; `source` is a display label.
+priv fn skill_to_loaded(s: blood_vibe.store.Skill, source: str) -> LoadedSkill {
+    LoadedSkill {
+        name: s.name.clone()
+        description: s.description.clone()
+        body: s.body.clone()
+        source: source.clone()
+    }
+}
+
+/// Keep only the last occurrence of each name, preserving the order of those
+/// surviving entries. Later sources win, so duplicates collapse onto the most
+/// specific definition.
+priv fn dedupe_by_latest_name(loaded: Vec<LoadedSkill>) -> Vec<LoadedSkill> {
+    let last: Map<str, u64> = Map.new()
+
+    let i: u64 = 0
+    while i < loaded.len() {
+        let s: LoadedSkill = loaded.get_cloned(i) ?? LoadedSkill {
+            name: ""
+            description: ""
+            body: ""
+            source: ""
+        }
+        last.insert(s.name.clone(), i)
+        i += 1
+    }
+
+    let out: Vec<LoadedSkill> = []
+    let j: u64 = 0
+    while j < loaded.len() {
+        let s: LoadedSkill = loaded.get_cloned(j) ?? LoadedSkill {
+            name: ""
+            description: ""
+            body: ""
+            source: ""
+        }
+        if last.lookup(s.name.clone()) is .Some(idx) && idx == j {
+            out.push(s)
+        }
+        j += 1
+    }
+
+    out
+}
+
+/// Resolve every applicable skill in order of increasing precedence: global
+/// disk, global DB, project disk, project DB, then requested workflow DB
+/// skills. A later definition with the same name overrides an earlier one.
+/// Missing directories and store errors are skipped, so this never fails.
+pub fn resolve_skills(global_dir: str, project_id: str, project_root: str, workflow_skill_names: Vec<str>) -> Vec<LoadedSkill> needs { sql.Db, std.sys.Fs } {
+    let all: Vec<LoadedSkill> = []
+
+    // 1) Global disk skills.
+    if !global_dir.is_empty() {
+        let disk: Vec<LoadedSkill> = load_disk_skills(global_dir, "global")
+        for s in move disk {
+            all.push(s)
+        }
+    }
+
+    // 2) Enabled global DB skills.
+    let globals: Vec<blood_vibe.store.Skill> = try {
+        blood_vibe.store.list_skills_by_scope("global", "")?
+    } catch {
+        err => []
+    }
+    for s in globals {
+        if s.enabled != 0 {
+            all.push(skill_to_loaded(s, "db:global"))
+        }
+    }
+
+    // 3) Project disk skills.
+    if !project_root.is_empty() {
+        let project_dir: str = std.path.join(std.path.join(project_root, ".agents"), "skills")
+        let disk: Vec<LoadedSkill> = load_disk_skills(project_dir, "project")
+        for s in move disk {
+            all.push(s)
+        }
+    }
+
+    // 4) Enabled project DB skills.
+    if !project_id.is_empty() {
+        let projects: Vec<blood_vibe.store.Skill> = try {
+            blood_vibe.store.list_skills_by_scope("project", project_id)?
+        } catch {
+            err => []
+        }
+        for s in projects {
+            if s.enabled != 0 {
+                all.push(skill_to_loaded(s, "db:project"))
+            }
+        }
+    }
+
+    // 5) Enabled workflow DB skills explicitly requested by the caller. A skill
+    //    is requested by its `name` or by its `scope_id` (the workflow id).
+    let workflows: Vec<blood_vibe.store.Skill> = try {
+        blood_vibe.store.list_skills()?
+    } catch {
+        err => []
+    }
+    for s in workflows {
+        if s.enabled == 0 || s.scope != "workflow" {
+            continue
+        }
+        if workflow_skill_names.contains(s.name.clone()) || workflow_skill_names.contains(s.scope_id.clone()) {
+            all.push(skill_to_loaded(s, "db:workflow"))
+        }
+    }
+
+    dedupe_by_latest_name(all)
+}
+
+// ---------------------------------------------------------------------------
+// Prompt rendering
+// ---------------------------------------------------------------------------
+
+/// Render resolved skills as a `<skills>` block ready to append to the LLM
+/// system prompt. Returns the empty string when there is nothing to add.
+pub fn format_skills_prompt(skills: Vec<LoadedSkill>) -> str {
+    if skills.is_empty() {
+        return ""
+    }
+
+    let out: str = std.text.with_capacity(256)
+    out.push("<skills>\n")
+    for s in skills {
+        out.push("### ")
+        out.push(s.name)
+        out.push(" (")
+        out.push(s.source)
+        out.push(")\n")
+        out.push(s.description)
+        out.push("\n")
+        out.push(s.body)
+        out.push("\n")
+    }
+    out.push("</skills>")
+    out
+}

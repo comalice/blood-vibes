@@ -1,0 +1,210 @@
+/// Pass 1 tests for the scoped skill loader: Markdown parsing, disk discovery,
+/// source precedence, and prompt rendering.
+namespace blood_vibe.skills;
+
+// ---------------------------------------------------------------------------
+// parse_skill_markdown
+// ---------------------------------------------------------------------------
+
+test "parse_skill_markdown reads yaml frontmatter" {
+    let text: str = "---\nname: my-skill\ndescription: does things\n---\n# Heading\nbody line\n"
+    let s: LoadedSkill = parse_skill_markdown("fallback", text, "disk")
+    assert s.name == "my-skill"
+    assert s.description == "does things"
+    assert s.body == "# Heading\nbody line"
+    assert s.source == "disk"
+}
+
+test "parse_skill_markdown without frontmatter uses fallback and full body" {
+    let text: str = "just a body\nsecond line\n"
+    let s: LoadedSkill = parse_skill_markdown("fallback", text, "disk")
+    assert s.name == "fallback"
+    assert s.description == ""
+    assert s.body == "just a body\nsecond line\n"
+    assert s.source == "disk"
+}
+
+test "parse_skill_markdown keeps fallback when frontmatter omits name" {
+    let text: str = "---\ndescription: only a description\n---\nbody\n"
+    let s: LoadedSkill = parse_skill_markdown("from-file", text, "disk")
+    assert s.name == "from-file"
+    assert s.description == "only a description"
+    assert s.body == "body"
+}
+
+// ---------------------------------------------------------------------------
+// load_disk_skills
+// ---------------------------------------------------------------------------
+
+test "load_disk_skills reads md files and subdir SKILL.md and skips others" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-skills-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "alpha.md"), "---\nname: alpha\ndescription: first\n---\nalpha body\n")?
+        std.sys.write_text(std.path.join(dir, "beta.md"), "beta body\n")?
+        std.sys.write_text(std.path.join(dir, "notes.txt"), "ignored\n")?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "gamma"))?
+        std.sys.write_text(std.path.join(std.path.join(dir, "gamma"), "SKILL.md"), "---\nname: gamma\ndescription: third\n---\ngamma body\n")?
+
+        let by_name: Map<str, LoadedSkill> = Map.new()
+        for s in move load_disk_skills(dir, "global") {
+            by_name.insert(s.name.clone(), s)
+        }
+
+        assert by_name.len() == 3u64
+        assert by_name.lookup("alpha") is .Some(s) && s.description == "first" && s.body == "alpha body"
+        assert by_name.lookup("beta") is .Some(s) && s.description == "" && s.body == "beta body\n" && s.source == "global"
+        assert by_name.lookup("gamma") is .Some(s) && s.description == "third" && s.body == "gamma body"
+
+        // A missing directory is not fatal, and the empty string is a no-op.
+        assert load_disk_skills(std.path.join(dir, "missing"), "global").len() == 0u64
+        assert load_disk_skills("", "global").len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// resolve_skills
+// ---------------------------------------------------------------------------
+
+test "resolve_skills layers sources and project overrides global" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-resolve-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let global_dir: str = std.path.join(tmp.path(), "global-skills")
+        let project_root: str = std.path.join(tmp.path(), "proj")
+        let project_skills: str = std.path.join(std.path.join(project_root, ".agents"), "skills")
+
+        std.sys.Fs.make_dir_all(global_dir)?
+        std.sys.Fs.make_dir_all(project_skills)?
+        std.sys.write_text(std.path.join(global_dir, "shared.md"), "shared global disk\n")?
+        std.sys.write_text(std.path.join(project_skills, "shared.md"), "shared project disk\n")?
+
+        // A global DB skill named "shared" sits between the two disk layers.
+        assert blood_vibe.store.create_skill(blood_vibe.store.Skill {
+            id: "sk-g-shared"
+            scope: "global"
+            scope_id: ""
+            name: "shared"
+            description: "db global"
+            body: "shared global db"
+            enabled: 1i64
+            created_at: 1i64
+            updated_at: 1i64
+        })? == 1
+        assert blood_vibe.store.create_skill(blood_vibe.store.Skill {
+            id: "sk-g-only"
+            scope: "global"
+            scope_id: ""
+            name: "db-only"
+            description: "only in db"
+            body: "db only body"
+            enabled: 1i64
+            created_at: 2i64
+            updated_at: 2i64
+        })? == 1
+        assert blood_vibe.store.create_skill(blood_vibe.store.Skill {
+            id: "sk-p-only"
+            scope: "project"
+            scope_id: "p-1"
+            name: "proj-only"
+            description: "project only"
+            body: "project only body"
+            enabled: 1i64
+            created_at: 3i64
+            updated_at: 3i64
+        })? == 1
+        // Disabled project skill must be skipped.
+        assert blood_vibe.store.create_skill(blood_vibe.store.Skill {
+            id: "sk-p-off"
+            scope: "project"
+            scope_id: "p-1"
+            name: "off"
+            description: ""
+            body: "disabled body"
+            enabled: 0i64
+            created_at: 4i64
+            updated_at: 4i64
+        })? == 1
+        // Workflow skills, selected by scope_id or by name.
+        assert blood_vibe.store.create_skill(blood_vibe.store.Skill {
+            id: "sk-wf-1"
+            scope: "workflow"
+            scope_id: "wf-1"
+            name: "wf-one"
+            description: ""
+            body: "workflow one"
+            enabled: 1i64
+            created_at: 5i64
+            updated_at: 5i64
+        })? == 1
+        assert blood_vibe.store.create_skill(blood_vibe.store.Skill {
+            id: "sk-wf-2"
+            scope: "workflow"
+            scope_id: "wf-2"
+            name: "wf-two"
+            description: ""
+            body: "workflow two"
+            enabled: 1i64
+            created_at: 6i64
+            updated_at: 6i64
+        })? == 1
+
+        let by_name: Map<str, LoadedSkill> = Map.new()
+        for s in move resolve_skills(global_dir, "p-1", project_root, ["wf-1"]) {
+            by_name.insert(s.name.clone(), s)
+        }
+
+        // Project disk wins over the global disk and global DB definitions.
+        assert by_name.lookup("shared") is .Some(s) && s.body == "shared project disk\n" && s.source == "project"
+        assert by_name.lookup("db-only") is .Some(s) && s.body == "db only body" && s.source == "db:global"
+        assert by_name.lookup("proj-only") is .Some(s) && s.source == "db:project"
+        // Workflow skill is selected by scope_id and only when requested.
+        assert by_name.lookup("wf-one") is .Some(s) && s.source == "db:workflow"
+        assert by_name.lookup("wf-two") is .None
+        // Disabled project skill is skipped entirely.
+        assert by_name.lookup("off") is .None
+
+        // A workflow requested by name is also included.
+        let by_workflow_name: Map<str, LoadedSkill> = Map.new()
+        for s in move resolve_skills("", "p-1", "", ["wf-two"]) {
+            by_workflow_name.insert(s.name.clone(), s)
+        }
+        assert by_workflow_name.lookup("wf-two") is .Some(s) && s.source == "db:workflow"
+        assert by_workflow_name.lookup("wf-one") is .None
+
+        // No global disk directory and no project root still includes enabled global DB skills.
+        let global_only: Vec<LoadedSkill> = resolve_skills("", "", "", [])
+        assert global_only.len() == 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// format_skills_prompt
+// ---------------------------------------------------------------------------
+
+test "format_skills_prompt renders an empty or populated block" {
+    let none: Vec<LoadedSkill> = []
+    assert format_skills_prompt(none) == ""
+
+    let skills: Vec<LoadedSkill> = [
+        LoadedSkill {
+            name: "a"
+            description: "desc a"
+            body: "body a"
+            source: "global"
+        }
+        LoadedSkill {
+            name: "b"
+            description: "desc b"
+            body: "body b"
+            source: "project"
+        }
+    ]
+    let prompt: str = format_skills_prompt(skills)
+    assert prompt == "<skills>\n### a (global)\ndesc a\nbody a\n### b (project)\ndesc b\nbody b\n</skills>"
+}

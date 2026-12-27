@@ -67,6 +67,20 @@ priv fn make_model(id: str, provider_id: str, model_id: str, label: str) -> bloo
     }
 }
 
+priv fn make_skill(id: str, scope: str, scope_id: str, name: str, enabled: i64) -> blood_vibe.store.Skill {
+    blood_vibe.store.Skill {
+        id: id.clone(),
+        scope: scope.clone(),
+        scope_id: scope_id.clone(),
+        name: name.clone(),
+        description: "Skill description",
+        body: "Skill body",
+        enabled: enabled,
+        created_at: 1i64,
+        updated_at: 1i64,
+    }
+}
+
 priv fn make_alert(id: str, title: str, body: str) -> blood_vibe.store.Alert {
     blood_vibe.store.Alert {
         id: id.clone(),
@@ -500,8 +514,11 @@ test "render_add_project_modal closes and refreshes the projects rail" {
     let html: str = render_add_project_modal()
     assert html.contains("hx-post=\"/projects\"")
     assert html.contains("hx-on::after-request=\"document.getElementById('modal-root').innerHTML=''\"")
-    assert html.contains("name=\"root_path\"")
+    assert html.contains("name=\"root_path\" value=\"\"")
     assert html.contains("cmd.exe")
+
+    let defaulted: str = render_add_project_modal_with_default("/work/default")
+    assert defaulted.contains("name=\"root_path\" value=\"/work/default\"")
 }
 
 test "render_session_stage renders a tool pill for an assistant turn that only called tools" {
@@ -525,6 +542,7 @@ test "render_move_project_modal offers existing and new project forms" {
         assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
         assert blood_vibe.store.create_project(make_project("p-2", "Beta", "/work/beta"))? == 1
         assert blood_vibe.store.create_session(make_session("s-1", "p-1", "Hello", "gpt"))? == 1
+        let _ = blood_vibe.store.set_app_setting("default_projects_dir", "/work/default", 1i64)?
 
         let html: str = render_move_project_modal("s-1")?
         assert html.contains("Move to Project")
@@ -534,11 +552,86 @@ test "render_move_project_modal offers existing and new project forms" {
         assert html.contains("value=\"p-1\" selected")
         assert html.contains("value=\"p-2\"")
         assert html.contains("name=\"new_project_name\"")
-        assert html.contains("name=\"new_project_root\"")
+        assert html.contains("name=\"new_project_root\" value=\"/work/default\"")
         assert html.contains("name=\"new_project_shell\" value=\"cmd.exe\"")
         assert html.contains("Create &amp; Move")
 
         let missing: str = render_move_project_modal("nope")?
         assert missing.contains("Session not found.")
+    }
+}
+
+test "render_settings_general_modal saves a default directory and shows all four tabs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.set_app_setting("default_projects_dir", "/work/projects", 1i64)?
+
+        let html: str = render_settings_general_modal()?
+        assert html.contains("hx-post=\"/settings/general\" hx-target=\"#modal-root\"")
+        assert html.contains("name=\"default_projects_dir\" value=\"/work/projects\"")
+        assert html.contains("placeholder=\"/home/user/git\"")
+        assert html.contains("Save Settings")
+        assert html.contains("hx-get=\"/settings?tab=general\" hx-target=\"#modal-root\"")
+        assert html.contains("hx-get=\"/settings?tab=providers\" hx-target=\"#modal-root\"")
+        assert html.contains("hx-get=\"/settings?tab=models\" hx-target=\"#modal-root\"")
+        assert html.contains("hx-get=\"/settings?tab=skills\" hx-target=\"#modal-root\"")
+    }
+}
+
+test "render_settings_skills_modal lists scoped skills and provides the add form" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_skill(make_skill("skill-global", "global", "", "Global Skill", 1i64))? == 1
+        assert blood_vibe.store.create_skill(make_skill("skill-project", "project", "p-1", "Project Skill", 0i64))? == 1
+        assert blood_vibe.store.create_skill(make_skill("skill-workflow", "workflow", "wf-1", "Workflow Skill", 1i64))? == 1
+
+        let html: str = render_settings_skills_modal()?
+        assert html.contains(">global</span>")
+        assert html.contains(">project</span>")
+        assert html.contains(">workflow</span>")
+        assert html.contains("p-1")
+        assert html.contains("wf-1")
+        assert html.contains("Global Skill")
+        assert html.contains("Project Skill")
+        assert html.contains("Workflow Skill")
+        assert html.contains("Skill description")
+        assert html.contains("hx-post=\"/skills/skill-global/toggle\" hx-target=\"#modal-root\">Disable</button>")
+        assert html.contains("hx-post=\"/skills/skill-project/toggle\" hx-target=\"#modal-root\">Enable</button>")
+        assert html.contains("hx-post=\"/skills/skill-global/delete\" hx-target=\"#modal-root\"")
+        assert html.contains("<details>")
+        assert html.contains("+ Add Skill")
+        assert html.contains("hx-post=\"/skills\" hx-target=\"#modal-root\"")
+        assert html.contains("<option value=\"global\">global</option>")
+        assert html.contains("<option value=\"project\">project</option>")
+        assert html.contains("<option value=\"workflow\">workflow</option>")
+        assert html.contains("name=\"scope_id\"")
+        assert html.contains("name=\"name\"")
+        assert html.contains("name=\"description\"")
+        assert html.contains("name=\"body\" rows=\"6\"")
+    }
+}
+
+test "render_project_settings_modal includes stored and disk project skills" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
+        assert blood_vibe.store.create_skill(make_skill("skill-project", "project", "p-1", "Stored Skill", 1i64))? == 1
+        std.sys.Fs.make_dir_all("/work/alpha/.agents/skills/disk-skill")?
+        std.sys.write_text(
+            "/work/alpha/.agents/skills/disk-skill/SKILL.md",
+            "---\nname: Disk Skill\ndescription: From disk\n---\nDisk body",
+        )?
+
+        let html: str = render_project_settings_modal("p-1")?
+        assert html.contains("Project Skills")
+        assert html.contains("Stored Skill")
+        assert html.contains("Disk Skill")
+        assert html.contains("From disk")
+        assert html.contains("(disk)")
+        assert html.contains("Add project skill")
+        assert html.contains("name=\"scope\" value=\"project\"")
+        assert html.contains("name=\"scope_id\" value=\"p-1\"")
+        assert html.contains("name=\"return_to\" value=\"project\"")
+        assert html.contains("hx-post=\"/skills\" hx-target=\"#modal-root\"")
     }
 }
