@@ -1081,3 +1081,778 @@ pre {
   font-weight: 600;
   color: var(--text);
 }
+
+/* ==========================================================================
+   1-to-1 Figma Component Styles (complete class coverage)
+   ========================================================================== */
+
+.shrink-0,
+.bv-icon {
+  flex-shrink: 0;
+}
+
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: var(--text-muted);
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.badge-info {
+  border-color: rgba(186, 164, 255, 0.3);
+  background: var(--tint);
+  color: var(--violet);
+}
+
+.badge-warning {
+  border-color: rgba(255, 204, 135, 0.35);
+  background: var(--warn-tint);
+  color: var(--warn);
+}
+
+/* Mobile rail scrim & toggle — NEVER take a grid cell on desktop */
+.mobile-rail-scrim {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 15;
+  border: 0;
+  padding: 0;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.mobile-rail-button {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  #app-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .left-rail {
+    display: none;
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(264px, 85vw);
+  }
+  #app-shell.mobile-rail-open .left-rail {
+    display: flex;
+  }
+  #app-shell.mobile-rail-open .mobile-rail-scrim {
+    display: block;
+  }
+  .mobile-rail-button {
+    display: inline-flex;
+  }
+}
+
+/* Left Rail: 4 tabs (Chats | Files | Runs | Memory) */
+.rail-tabs {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+/* Project Context box */
+.project-context-box {
+  flex-shrink: 0;
+  padding: 12px 12px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#app-shell.rail-collapsed .project-context-box {
+  display: none;
+}
+
+.project-selector-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.project-selector-icon {
+  position: absolute;
+  left: 10px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--violet);
+  pointer-events: none;
+}
+
+.project-selector-caret {
+  position: absolute;
+  right: 10px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.project-selector {
+  width: 100%;
+  min-height: 40px;
+  padding: 6px 28px 6px 34px;
+  border-radius: 9px;
+  border: 1px solid rgba(186, 164, 255, 0.32);
+  background: var(--tint);
+  color: var(--text);
+  font-weight: 600;
+  font-size: 13.5px;
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-selector option,
+.project-selector optgroup {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.project-context-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.project-overview-button,
+.project-context-link {
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: left;
+}
+
+.project-overview-button:hover,
+.project-context-link:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* Chats rail section */
+.chats-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.new-chat-button {
+  width: 100%;
+  justify-content: flex-start;
+  min-height: 40px;
+  border: 1px solid rgba(186, 164, 255, 0.32);
+  background: var(--tint);
+  color: var(--violet);
+  font-weight: 600;
+}
+
+.new-chat-button:hover {
+  background: var(--hover);
+}
+
+.rail-list-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 4px 2px;
+}
+
+.rail-chat-count {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.rail-chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rail-chat-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+  border: 1px solid transparent;
+}
+
+.rail-chat-row:hover {
+  background: var(--hover);
+}
+
+.rail-chat-row.is-active {
+  background: var(--tint);
+  border-color: rgba(186, 164, 255, 0.28);
+}
+
+.rail-chat-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+
+.rail-chat-row:hover .rail-chat-main,
+.rail-chat-row:focus-within .rail-chat-main {
+  padding-right: 72px;
+}
+
+.rail-chat-icon {
+  display: inline-flex;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.rail-chat-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.rail-chat-actions {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.rail-chat-row:hover .rail-chat-actions,
+.rail-chat-row:focus-within .rail-chat-actions {
+  display: inline-flex;
+}
+
+.rail-section-footer {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.rail-archive-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.rail-archive-toggle:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rail-search {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Rail footer buttons */
+.workspace-status {
+  display: inline-flex;
+  align-items: center;
+}
+
+.rail-footer-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.rail-footer-button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* Center Stage Top Bar & Breadcrumb */
+.breadcrumb-icon {
+  display: inline-flex;
+  color: var(--violet);
+  flex-shrink: 0;
+}
+
+.breadcrumb-project {
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--violet);
+  font-weight: 600;
+  font-size: 14px;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.breadcrumb-project:hover {
+  background: var(--tint);
+}
+
+.model-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.model-button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.model-status-dot,
+.status-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--violet);
+  flex-shrink: 0;
+}
+
+.chat-workflow-button {
+  margin-left: 4px;
+}
+
+/* Chat Messages (1-to-1 Figma) */
+.message-user-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.message-user-copy {
+  max-width: 88%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.message-meta {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.message-content {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 12px 12px 3px 12px;
+  border: 1px solid rgba(186, 164, 255, 0.24);
+  background: var(--tint);
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.55;
+}
+
+.message-avatar,
+.user-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  margin-top: 20px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.assistant-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.assistant-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.assistant-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+}
+
+.assistant-name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.assistant-role {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.assistant-prose {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.6;
+  color: var(--text);
+}
+
+/* Tool Pills */
+.tool-pill-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tool-terminal {
+  display: inline-flex;
+  color: var(--text-muted);
+}
+
+.tool-pill-name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.tool-pill-meta {
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.tool-check {
+  display: inline-flex;
+  color: var(--success);
+}
+
+.tool-chevron {
+  display: inline-flex;
+  color: var(--text-muted);
+  margin-left: auto;
+}
+
+/* Diff Card (1-to-1 Figma) */
+.diff-card-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.diff-icon {
+  display: inline-flex;
+  color: var(--violet);
+}
+
+.diff-card-title {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-proposed {
+  font-family: inherit;
+  font-weight: 400;
+}
+
+.approval-status,
+.status-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--warn-tint);
+  color: var(--warn);
+}
+
+.diff-card-body {
+  background: var(--bg);
+  padding: 6px 0;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-x: auto;
+}
+
+.diff-line {
+  display: grid;
+  grid-template-columns: 38px 18px 1fr;
+  padding: 0 12px 0 4px;
+  white-space: pre;
+}
+
+.diff-line-number {
+  padding-right: 8px;
+  text-align: right;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.diff-line-sign {
+  text-align: center;
+  user-select: none;
+}
+
+.diff-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 13px;
+  border-top: 1px solid var(--border);
+}
+
+.diff-summary {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Workflow Stepper */
+.wf-stepper-icon {
+  display: inline-flex;
+  color: var(--violet);
+}
+
+.wf-stepper-title {
+  font-weight: 600;
+}
+
+.wf-stepper-chevron {
+  margin-left: auto;
+  display: inline-flex;
+  color: var(--text-muted);
+}
+
+.wf-step-icon {
+  display: inline-flex;
+}
+
+.wf-step-copy {
+  display: inline-flex;
+  flex-direction: column;
+}
+
+.wf-step-title {
+  font-weight: 600;
+}
+
+.wf-step-detail {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+/* Composer */
+.composer-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.composer-hint-sep {
+  padding: 0 4px;
+}
+
+.attach-button {
+  min-height: 34px;
+  padding: 4px 8px;
+}
+
+.thinking-indicator {
+  font-size: 12.5px;
+  color: var(--violet);
+}
+
+.empty-conversation {
+  max-width: 380px;
+  margin: 56px auto;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Project Dashboard (1-to-1 Figma) */
+.dashboard-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.dashboard-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.dashboard-heading-copy {
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.dashboard-title {
+  margin: 4px 0 0;
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.dashboard-root,
+.dashboard-description {
+  margin: 8px 0 0;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.dashboard-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.dashboard-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.stat-label {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.dashboard-section-title {
+  margin: 8px 0 6px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.dashboard-chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dashboard-chat-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+}
+
+.dashboard-chat-row:hover {
+  background: var(--hover);
+}
+
+.dashboard-chat-title {
+  flex: 1 1 auto;
+  font-weight: 500;
+}
+
+.drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
