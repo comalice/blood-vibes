@@ -128,7 +128,7 @@ pub fn render_shell(
     let close_icon: str = icon("x")
     """
     <!doctype html>
-    <html lang="en">
+    <html lang="en" data-theme="dark">
     <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -252,7 +252,17 @@ pub fn render_shell(
             el.classList.add('is-active');
             el.setAttribute('aria-pressed', 'true');
             var shell = document.getElementById('app-shell');
-            if (shell) shell.classList.remove('mobile-rail-open');
+            if (shell) {
+                shell.classList.remove('rail-collapsed');
+                shell.classList.remove('mobile-rail-open');
+            }
+        }
+        function bvSelectChatRow(btn) {
+            var selected = btn.closest('.rail-chat-row');
+            if (!selected) return;
+            var rows = document.querySelectorAll('.rail-chat-row');
+            for (var i = 0; i < rows.length; i++) rows[i].classList.remove('is-active');
+            selected.classList.add('is-active');
         }
         function bvToggleRail() {
             var shell = document.getElementById('app-shell');
@@ -264,6 +274,7 @@ pub fn render_shell(
             var shell = document.getElementById('app-shell');
             if (!shell) return;
             var next = shell.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+            document.documentElement.setAttribute('data-theme', next);
             shell.setAttribute('data-theme', next);
             try { localStorage.setItem('blood-vibe-theme', next); } catch (e) {}
             var button = document.getElementById('theme-toggle');
@@ -272,10 +283,13 @@ pub fn render_shell(
         function bvInitTheme() {
             var shell = document.getElementById('app-shell');
             if (!shell) return;
+            var next = shell.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
             try {
                 var saved = localStorage.getItem('blood-vibe-theme');
-                if (saved === 'light' || saved === 'dark') shell.setAttribute('data-theme', saved);
+                if (saved === 'light' || saved === 'dark') next = saved;
             } catch (e) {}
+            document.documentElement.setAttribute('data-theme', next);
+            shell.setAttribute('data-theme', next);
         }
         function bvClosePickers(except) {
             var open = document.querySelectorAll('.model-picker.is-open');
@@ -368,6 +382,16 @@ pub fn render_shell(
             inner.appendChild(thinking);
             stream.scrollTop = stream.scrollHeight;
         }
+        function bvCopyCode(btn) {
+            if (!navigator.clipboard || !btn.parentElement) return;
+            var code = btn.parentElement.querySelector('pre code');
+            if (!code) return;
+            var original = btn.textContent || 'Copy';
+            navigator.clipboard.writeText(code.textContent || '').then(function() {
+                btn.textContent = 'Copied';
+                setTimeout(function() { btn.textContent = original; }, 1400);
+            }).catch(function() { btn.textContent = original; });
+        }
         function bvAttachFile(relPath) {
             var input = document.querySelector('.composer-input');
             if (input) {
@@ -379,7 +403,7 @@ pub fn render_shell(
         }
         function bvFilterList(input) {
             var q = (input.value || '').toLowerCase().trim();
-            var scope = input.closest('.attach-picker') || document;
+            var scope = input.closest('.attach-picker') || input.closest('.rail-section') || document;
             var rows = scope.querySelectorAll('[data-file-path]');
             var shown = 0;
             for (var i = 0; i < rows.length; i++) {

@@ -101,6 +101,10 @@ test "GET root renders the full application shell" {
         assert body.contains("<!doctype html>")
         assert body.contains("Welcome to blood-vibe")
         assert body.contains("id=\"rail-content\"")
+        assert body.contains("function bvCopyCode(btn)")
+        assert body.contains("function bvSelectChatRow(btn)")
+        assert body.contains("document.documentElement.setAttribute('data-theme', next)")
+        assert body.contains("shell.classList.remove('rail-collapsed')")
     }
 }
 
@@ -206,6 +210,37 @@ test "GET rail projects returns the updated project fragment" {
     }
 }
 
+test "project archive and delete replace rail, project context, and center stage" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "", "General chat"))?
+        for action in ["archive", "delete"] {
+            let response: http.Response = http.call(
+                .Post,
+                "/projects/project-1/${action}",
+                "Content-Type: application/x-www-form-urlencoded",
+                "",
+            )
+            let body: str = response_text(response)
+            assert response.status == 200u16
+            assert body.contains("General chat")
+            assert body.contains("id=\"project-context\"")
+            assert body.contains("hx-swap-oob=\"outerHTML:#project-context\"")
+            assert body.contains("id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"outerHTML\"")
+            assert body.contains("data-stage-project-id=\"\"")
+            assert body.contains("NO PROJECT SELECTED")
+        }
+    }
+}
+
 test "GET rail chats filters sessions by project" {
     provide {
         std.sys.MemFs,
@@ -253,6 +288,38 @@ test "GET alerts ticks schedules and returns the alerts drawer" {
         assert body.contains("Build finished")
         assert body.contains("The build succeeded")
         assert body.contains("Pending Approvals")
+    }
+}
+
+test "POST alerts read-all appends an OOB zero badge" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_alert(blood_vibe.store.Alert {
+            id: "alert-1",
+            project_id: "project-1",
+            session_id: "session-1",
+            kind: "job",
+            title: "Build finished",
+            body: "The build succeeded",
+            is_read: 0i64,
+            created_at: 1i64,
+        })?
+        let response: http.Response = http.call(
+            .Post,
+            "/alerts/read-all",
+            "Content-Type: application/x-www-form-urlencoded",
+            "",
+        )
+        assert response.status == 200u16
+        assert response_text(response).contains("<span id=\"alerts-badge\" class=\"badge alert-badge\" hx-swap-oob=\"outerHTML\">0</span>")
+        assert blood_vibe.store.count_unread_alerts()? == 0i64
     }
 }
 
@@ -543,7 +610,7 @@ test "POST skills creates, toggles, and deletes a scoped skill" {
             .Post,
             "/skills",
             "Content-Type: application/x-www-form-urlencoded",
-            "scope=project&scope_id=project-1&name=Project+Skill&description=Project+guidance&body=Run+tests&return_to=project",
+            "scope=project&project_id=project-1&name=Project+Skill&description=Project+guidance&body=Run+tests&return_to=project",
         )
         assert created.status == 200u16
         assert response_text(created).contains("Project Settings")
@@ -823,5 +890,37 @@ test "POST approvals approve resumes the agent when the last approval clears" {
         assert has_continuation
         let pending: Vec<blood_vibe.store.PendingApproval> = blood_vibe.store.list_pending_approvals_by_session("session-1")?
         assert pending.len() == 1u64 && pending[0].status == "approved"
+    }
+}
+
+test "GET drawer file honors encoded paths and the start query" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        std.sys.Fs.make_dir_all("/work/alpha/dir")?
+        let content: str = ""
+        for line in 1..=201u64 {
+            content.push("line ${line}\n")
+        }
+        std.sys.write_text("/work/alpha/dir/note.txt", content)?
+
+        let first: http.Response = http.call(.Get, "/drawer/file?project_id=project-1&path=dir%2Fnote.txt")
+        assert first.status == 200u16
+        assert response_text(first).contains("path=dir%2Fnote.txt&start=201")
+        assert response_text(first).contains("Load next 200 lines")
+
+        let next: http.Response = http.call(.Get, "/drawer/file?project_id=project-1&path=dir%2Fnote.txt&start=201")
+        let body: str = response_text(next)
+        assert next.status == 200u16
+        assert body.contains("line 201\n")
+        assert !body.contains("line 1\n")
+        assert !body.contains("Load next 200 lines")
     }
 }

@@ -153,6 +153,14 @@ test "url_decode handles plus signs, percent escapes, and invalid input" {
     assert url_decode("") == ""
 }
 
+test "url_encode escapes query delimiters and round-trips UTF-8 paths" {
+    assert url_encode("src/main blood#1.blood") == "src%2Fmain%20blood%231.blood"
+    assert url_encode("café") == "caf%C3%A9"
+    assert url_encode("AZaz09-._~") == "AZaz09-._~"
+    let original: str = "dir/a file & more/✓.blood"
+    assert url_decode(url_encode(original)) == original
+}
+
 test "parse_form_body decodes pairs and parse_query_params strips the leading question mark" {
     let form: Map<str, str> = parse_form_body("a=hello+world&b=%2Ffoo%2Fbar")
     assert form.get("a")? == "hello world"
@@ -166,6 +174,26 @@ test "parse_form_body decodes pairs and parse_query_params strips the leading qu
     assert query.get("x")? == "1"
     assert query.get("y")? == "two words"
     assert parse_query_params("x=1").get("x")? == "1"
+}
+
+test "render_markdown_html escapes source HTML and composes blocks and inline marks" {
+    let html: str = render_markdown_html("# Title\n\nHello **bold** and `<tag>`.\n\n```blood\nlet x = \"<safe>\";\n```\n\n- one\n* two **three**")
+    assert html.contains("<h1>Title</h1>")
+    assert html.contains("<p>Hello <strong>bold</strong> and <code>&lt;tag&gt;</code>.</p>")
+    assert html.contains("class=\"md-code-wrap\"")
+    assert html.contains("onclick=\"bvCopyCode(this)\"")
+    assert html.contains("<pre class=\"code-block\"><code>let x = &quot;&lt;safe&gt;&quot;;</code></pre>")
+    assert html.contains("<ul><li>one</li><li>two <strong>three</strong></li></ul>")
+    assert !html.contains("<safe>")
+    assert !html.contains("<tag>")
+}
+
+test "render_markdown_html supports heading levels and keeps code markers literal" {
+    let html: str = render_markdown_html("## Second\n### Third\n`**not bold**` and **bold**")
+    assert html.contains("<h2>Second</h2>")
+    assert html.contains("<h3>Third</h3>")
+    assert html.contains("<code>**not bold**</code>")
+    assert html.contains("<strong>bold</strong>")
 }
 
 // ---------------------------------------------------------------------------
@@ -229,8 +257,15 @@ test "render_rail_files lists clickable files and opens the drawer" {
 
         let html: str = render_rail_files("p-1")?
         assert html.contains("src/main.blood")
-        assert html.contains("/drawer/file?project_id=p-1&path=src/main.blood")
+        assert html.contains("/drawer/file?project_id=p-1&path=src%2Fmain.blood")
+        assert html.contains("2 lines")
+        assert html.contains("oninput=\"bvFilterList(this)\"")
+        assert html.contains("data-file-path=\"src/main.blood\"")
         assert html.contains("drawer-open")
+
+        let general: str = render_rail_files("")?
+        assert general.contains("General chats have no project folder. Select a project above to browse files.")
+        assert !general.contains("src/main.blood")
     }
 }
 
@@ -270,6 +305,8 @@ test "render_rail_memory renders the search form and hit cards" {
 
         let hits: str = render_rail_memory("p-1", "alpha", false)?
         assert hits.contains("alpha beta gamma")
+        assert hits.contains("class=\"memory-hit\"")
+        assert !hits.contains("class=\"message-content\"")
         assert hits.contains("/drawer/memory/m-1")
 
         let none: str = render_rail_memory("p-1", "zzzznomatch", false)?
@@ -317,6 +354,51 @@ test "render_session_stage renders toggles, messages, inline approval, and compo
         assert settings_html.contains("hx-post=\"/sessions/s-1/toggles\"")
         assert settings_html.contains("name=\"auto_approve_edits\"")
         assert settings_html.contains("name=\"auto_approve_shell\"")
+        assert settings_html.contains("hx-vals='{\"project_id\":\"p-1\"}'")
+        assert settings_html.contains("hx-confirm=\"Delete this chat? This cannot be undone.\"")
+    }
+}
+
+test "render_session_stage makes every auto-approve posture visible" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let edits: blood_vibe.store.Session = make_session("s-edits", "", "Edits", "gpt")
+        edits.auto_approve_edits = 1i64
+        edits.auto_approve_shell = 0i64
+        assert blood_vibe.store.create_session(edits)? == 1
+        let shell: blood_vibe.store.Session = make_session("s-shell", "", "Shell", "gpt")
+        shell.auto_approve_edits = 0i64
+        shell.auto_approve_shell = 1i64
+        assert blood_vibe.store.create_session(shell)? == 1
+        let both: blood_vibe.store.Session = make_session("s-both", "", "Both", "gpt")
+        both.auto_approve_edits = 1i64
+        both.auto_approve_shell = 1i64
+        assert blood_vibe.store.create_session(both)? == 1
+        let off: blood_vibe.store.Session = make_session("s-off", "", "Off", "gpt")
+        off.auto_approve_edits = 0i64
+        off.auto_approve_shell = 0i64
+        assert blood_vibe.store.create_session(off)? == 1
+
+        let edits_html: str = render_session_stage("s-edits")?
+        assert edits_html.contains("class=\"badge badge-warning\"")
+        assert edits_html.contains(">Auto: Edits</button>")
+        assert render_session_stage("s-shell")?.contains(">Auto: Shell</button>")
+        assert render_session_stage("s-both")?.contains(">Auto: Edits+Shell</button>")
+        assert !render_session_stage("s-off")?.contains("Auto:")
+    }
+}
+
+test "render_session_stage renders assistant Markdown as clean prose" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_session(make_session("s-1", "", "Markdown", "gpt"))? == 1
+        assert blood_vibe.store.create_message(make_message("m-1", "s-1", "assistant", "# Answer\nUse **bold** and `<tag>`."))? == 1
+        let html: str = render_session_stage("s-1")?
+        assert html.contains("class=\"assistant-prose\"")
+        assert !html.contains("message-content assistant-prose")
+        assert html.contains("<h1>Answer</h1>")
+        assert html.contains("<strong>bold</strong>")
+        assert html.contains("<code>&lt;tag&gt;</code>")
     }
 }
 
@@ -354,6 +436,8 @@ test "render_session_stage reports a missing session and render_welcome_stage is
         assert welcome.contains("Welcome to blood-vibe")
         assert welcome.contains("hx-post=\"/sessions/new\"")
         assert welcome.contains("hx-get=\"/modals/add-project\"")
+        assert welcome.contains("Configure Providers &amp; Models")
+        assert welcome.contains("hx-get=\"/settings\" hx-target=\"#modal-root\"")
     }
 }
 
@@ -368,7 +452,7 @@ test "render_file_drawer shows escaped file contents in a pre block" {
         blood_vibe.store.init_schema()?
         assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/proj"))? == 1
 
-        let html: str = render_file_drawer("p-1", "note.txt")?
+        let html: str = render_file_drawer("p-1", "note.txt", 1u64)?
         assert html.contains("<pre class=\"code-block\">")
         assert html.contains("&lt;b&gt;hi&lt;/b&gt;")
         assert !html.contains("<b>hi</b>")
@@ -395,20 +479,36 @@ test "render_alerts_drawer lists alerts and app-wide pending approvals" {
     }
 }
 
-test "render_workflow_drawer shows the stepper, context, and controls" {
+test "render_workflow_drawer shows only controls valid for the run status" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         blood_vibe.store.init_schema()?
         assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
         let def: str = blood_vibe.runs.builtin_preset_json()
         let _ = blood_vibe.runs.workflow_launch("r-1", "p-1", "s-1", def, "{}", "", 1i64)?
 
-        let html: str = render_workflow_drawer("r-1")?
-        assert html.contains("wf-stepper")
-        assert html.contains("diagnose")
-        assert html.contains("hx-post=\"/workflows/r-1/step\"")
-        assert html.contains("hx-post=\"/workflows/r-1/approve\"")
-        assert html.contains("hx-post=\"/workflows/r-1/reject\"")
-        assert html.contains("hx-post=\"/workflows/r-1/cancel\"")
+        let running: str = render_workflow_drawer("r-1")?
+        assert running.contains("wf-stepper")
+        assert running.contains("diagnose")
+        assert running.contains("drawer-subheader")
+        assert !running.contains("drawer-header")
+        assert running.contains("hx-post=\"/workflows/r-1/step\"")
+        assert running.contains("hx-post=\"/workflows/r-1/cancel\"")
+        assert !running.contains("hx-post=\"/workflows/r-1/approve\"")
+        assert !running.contains("hx-post=\"/workflows/r-1/reject\"")
+
+        let _ = blood_vibe.store.set_workflow_run_status("r-1", "awaiting_approval", "approve", 2i64)?
+        let approval: str = render_workflow_drawer("r-1")?
+        assert approval.contains("hx-post=\"/workflows/r-1/step\"")
+        assert approval.contains("hx-post=\"/workflows/r-1/approve\"")
+        assert approval.contains("hx-post=\"/workflows/r-1/reject\"")
+        assert approval.contains("hx-post=\"/workflows/r-1/cancel\"")
+
+        let _ = blood_vibe.store.set_workflow_run_status("r-1", "completed", "done", 3i64)?
+        let completed: str = render_workflow_drawer("r-1")?
+        assert !completed.contains("hx-post=\"/workflows/r-1/step\"")
+        assert !completed.contains("hx-post=\"/workflows/r-1/approve\"")
+        assert !completed.contains("hx-post=\"/workflows/r-1/reject\"")
+        assert !completed.contains("hx-post=\"/workflows/r-1/cancel\"")
 
         let missing: str = render_workflow_drawer("nope")?
         assert missing.contains("Workflow run not found.")
@@ -431,6 +531,10 @@ test "render_memory_drawer renders text, replies, and a next-page button" {
         let html: str = render_memory_drawer("m-1", 0u64)
         assert html.contains("0123456789")
         assert html.contains("first reply")
+        assert html.contains("code-block memory-hit")
+        assert html.contains("drawer-subheader")
+        assert !html.contains("drawer-header")
+        assert html.contains("hx-get=\"/sessions/s-1\" hx-target=\"#center-stage\">Open session</button>")
         assert html.contains("/drawer/memory/m-1?offset=")
 
         let missing: str = render_memory_drawer("nope", 0u64)
@@ -452,6 +556,7 @@ test "render_settings_modal providers tab masks keys and is divorced from models
         assert !html.contains("sk-1234567890")
         assert !html.contains("openai/gpt-4o-mini")
         assert html.contains("hx-post=\"/providers/prov-1/delete\"")
+        assert html.contains("hx-confirm=\"Delete this provider? This cannot be undone.\"")
         assert html.contains("hx-get=\"/settings/providers/new\"")
         assert html.contains("Add New Provider")
         assert html.contains("Upstream Presets")
@@ -490,6 +595,7 @@ test "render_settings_models_modal renders roles, registered models, and the mod
         assert html.contains("Summarization")
         assert html.contains("Session Title")
         assert html.contains("hx-post=\"/settings/roles\"")
+        assert html.contains("data-autosubmit=\"true\"")
         assert html.contains("name=\"model_ref\"")
         assert html.contains("model-picker-search")
         assert html.contains("data-value=\"prov-1::gpt-4o\"")
@@ -500,6 +606,7 @@ test "render_settings_models_modal renders roles, registered models, and the mod
         assert html.contains("Registered Models")
         assert html.contains("GPT-4o")
         assert html.contains("hx-post=\"/models/model-1/delete\"")
+        assert html.contains("hx-confirm=\"Delete this model? This cannot be undone.\"")
         assert html.contains("hx-get=\"/settings/models/new\"")
         assert html.contains("id=\"model-form-slot\"")
 
@@ -613,6 +720,8 @@ test "render_settings_skills_modal lists scoped skills and provides the add form
         assert html.contains("<option value=\"project\">project</option>")
         assert html.contains("<option value=\"workflow\">workflow</option>")
         assert html.contains("name=\"scope_id\"")
+        assert html.contains("id=\"skill-project-id\" name=\"project_id\"")
+        assert html.contains("hx-confirm=\"Delete this skill? This cannot be undone.\"")
         assert html.contains("name=\"name\"")
         assert html.contains("name=\"description\"")
         assert html.contains("name=\"body\" rows=\"6\"")
@@ -641,6 +750,10 @@ test "render_project_settings_modal includes stored and disk project skills" {
         assert html.contains("name=\"scope_id\" value=\"p-1\"")
         assert html.contains("name=\"return_to\" value=\"project\"")
         assert html.contains("hx-post=\"/skills\" hx-target=\"#modal-root\"")
+        assert html.contains("hx-post=\"/skills/skill-project/toggle\"")
+        assert html.contains(">Disable</button>")
+        assert html.contains("hx-post=\"/skills/skill-project/delete\"")
+        assert html.contains("hx-post=\"/projects/p-1/delete\" hx-target=\"#rail-content\" hx-confirm=")
     }
 }
 
@@ -718,8 +831,33 @@ test "render_file_drawer offers Attach to chat" {
         std.sys.write_text("/proj/note.txt", "hi\n")?
         blood_vibe.store.init_schema()?
         assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/proj"))? == 1
-        let html: str = render_file_drawer("p-1", "note.txt")?
+        let html: str = render_file_drawer("p-1", "note.txt", 1u64)?
         assert html.contains("Attach to chat")
         assert html.contains("bvAttachFile('note.txt')")
+    }
+}
+
+test "render_file_drawer loads independent 200-line windows" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/proj/dir")?
+        let content: str = ""
+        for line in 1..=205u64 {
+            content.push("line ${line}\n")
+        }
+        std.sys.write_text("/proj/dir/note.txt", content)?
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/proj"))? == 1
+
+        let first: str = render_file_drawer("p-1", "dir/note.txt", 1u64)?
+        assert first.contains("line 1\n")
+        assert first.contains("line 200\n")
+        assert !first.contains("line 201\n")
+        assert first.contains("path=dir%2Fnote.txt&start=201")
+        assert first.contains("Load next 200 lines")
+
+        let second: str = render_file_drawer("p-1", "dir/note.txt", 201u64)?
+        assert second.contains("line 201\n")
+        assert second.contains("line 205\n")
+        assert !second.contains("Load next 200 lines")
     }
 }

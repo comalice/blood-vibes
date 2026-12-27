@@ -210,6 +210,20 @@ priv fn project_response_with_context(project_id: str) -> http.Response needs { 
     ok_html("${stage}${context}${rail}")
 }
 
+priv fn general_stage_oob() -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let stage: str = blood_vibe.ui.render_project_stage("")?
+    "<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"outerHTML\">${stage}</main>"
+}
+
+/// Archiving or deleting the selected project always returns to an honest
+/// General context and replaces every fragment that could retain ghost state.
+priv fn general_project_response() -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let rail: str = blood_vibe.ui.render_rail_chats("")?
+    let context: str = project_context_oob("")?
+    let stage: str = general_stage_oob()?
+    ok_html("${rail}${context}${stage}")
+}
+
 priv struct ModelSelection {
     provider: blood_vibe.store.Provider
     model: str
@@ -839,10 +853,16 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         }
         CREATE_SKILL => {
             let form: Map<str, str> = request_form(req)?
-            let scope_id: str = form_value(form, "scope_id")
+            let scope: str = form_value(form, "scope")
+            let picked_project_id: str = form_value(form, "project_id")
+            let scope_id: str = if scope == "project" && !picked_project_id.is_empty() {
+                picked_project_id
+            } else {
+                form_value(form, "scope_id")
+            }
             let skill: blood_vibe.store.Skill = blood_vibe.store.Skill {
                 id: new_id("skill", now_ns),
-                scope: form_value(form, "scope"),
+                scope: scope.clone(),
                 scope_id: scope_id.clone(),
                 name: form_value(form, "name"),
                 description: form_value(form, "description"),
@@ -859,6 +879,7 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             }
         }
         TOGGLE_SKILL => {
+            let form: Map<str, str> = request_form(req)?
             let skill_id: str = req.param(0u64) ?? ""
             let found: Option<blood_vibe.store.Skill> = blood_vibe.store.get_skill(skill_id.clone())?
             let .Some(skill) = found else {
@@ -866,11 +887,20 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             }
             let enabled: i64 = if skill.enabled == 1i64 { 0i64 } else { 1i64 }
             let _ = blood_vibe.store.set_skill_enabled(skill_id, enabled, now_ms)?
-            ok_html(blood_vibe.ui.render_settings_skills_modal()?)
+            if form_value(form, "return_to") == "project" {
+                ok_html(blood_vibe.ui.render_project_settings_modal(form_value(form, "project_id"))?)
+            } else {
+                ok_html(blood_vibe.ui.render_settings_skills_modal()?)
+            }
         }
         DELETE_SKILL => {
+            let form: Map<str, str> = request_form(req)?
             let _ = blood_vibe.store.delete_skill(req.param(0u64) ?? "")?
-            ok_html(blood_vibe.ui.render_settings_skills_modal()?)
+            if form_value(form, "return_to") == "project" {
+                ok_html(blood_vibe.ui.render_project_settings_modal(form_value(form, "project_id"))?)
+            } else {
+                ok_html(blood_vibe.ui.render_settings_skills_modal()?)
+            }
         }
         CREATE_PROVIDER => {
             let form: Map<str, str> = request_form(req)?
@@ -1086,7 +1116,7 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         PROJECT_ARCHIVE => {
             let project_id: str = req.param(0u64) ?? ""
             let _ = blood_vibe.store.set_project_archived(project_id, 1i64)?
-            ok_html(blood_vibe.ui.render_rail_projects()?)
+            general_project_response()?
         }
         PROJECT_UNARCHIVE => {
             let project_id: str = req.param(0u64) ?? ""
@@ -1096,7 +1126,7 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         PROJECT_DELETE => {
             let project_id: str = req.param(0u64) ?? ""
             let _ = blood_vibe.store.delete_project(project_id)?
-            ok_html(blood_vibe.ui.render_rail_projects()?)
+            general_project_response()?
         }
         GET_SESSION => session_response(req.param(0u64) ?? "")?,
         SESSION_TOGGLES => update_session_toggles(req, req.param(0u64) ?? "")?,
@@ -1119,9 +1149,11 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         REJECT => resolve_approval_route(req, req.param(0u64) ?? "", false, now_ns, now_ms)?,
         FILE_DRAWER => {
             let query: Map<str, str> = request_query(req)?
+            let start: u64 = std.num.parse_u64(form_value(query, "start")) ?? 1u64
             ok_html(blood_vibe.ui.render_file_drawer(
                 form_value(query, "project_id"),
                 form_value(query, "path"),
+                start,
             )?)
         }
         ALERTS => {
@@ -1130,7 +1162,8 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         }
         READ_ALERTS => {
             let _ = blood_vibe.store.mark_all_alerts_read()?
-            ok_html(blood_vibe.ui.render_alerts_drawer()?)
+            let drawer: str = blood_vibe.ui.render_alerts_drawer()?
+            ok_html("${drawer}<span id=\"alerts-badge\" class=\"badge alert-badge\" hx-swap-oob=\"outerHTML\">0</span>")
         }
         WORKFLOWS => {
             let query: Map<str, str> = request_query(req)?
