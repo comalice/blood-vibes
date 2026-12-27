@@ -2035,6 +2035,33 @@ pub fn render_settings_skills_modal() -> str needs { sql.Db, std.sys.Fs } fails 
     out.push("<span class=\"unsaved-badge\">Unsaved changes</span>")
     out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-ghost\" onclick=\"bvCloseModal()\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Skill</button></div>")
     out.push("</form></details>")
+
+    out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Starter Skills Pack (from pi-tools)</div>")
+    out.push("<p class=\"muted\">Click Install on any curated skill to add it as a global skill (disabled by default until you enable it, keeping context light).</p>")
+    out.push("<ul class=\"rail-list\">")
+    for starter in blood_vibe.skills_catalog.starter_skills() {
+        let safe_sid: str = blood_vibe.escape_html(starter.id)
+        let safe_sname: str = blood_vibe.escape_html(starter.name)
+        let safe_sdesc: str = blood_vibe.escape_html(starter.description)
+        let already: bool = false
+        for existing in skills {
+            if existing.name == starter.name {
+                already = true
+            }
+        }
+        out.push("<li class=\"rail-list-item\">")
+        out.push("<strong>${safe_sname}</strong>")
+        out.push("<div class=\"muted\">${safe_sdesc}</div>")
+        out.push("<div class=\"card-actions\">")
+        if already {
+            out.push("<span class=\"badge badge-success\">Installed</span>")
+        } else {
+            out.push("<button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/skills/install-starter\" hx-vals='{\"starter_id\":\"${safe_sid}\"}' hx-target=\"#modal-root\">Install</button>")
+        }
+        out.push("</div>")
+        out.push("</li>")
+    }
+    out.push("</ul>")
     out.push("</div>")
     out.push("</div>")
     out.push("</div>")

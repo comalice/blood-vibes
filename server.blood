@@ -66,6 +66,7 @@ priv const CREATE_SKILL: u32 = 57u32
 priv const TOGGLE_SKILL: u32 = 58u32
 priv const DELETE_SKILL: u32 = 59u32
 priv const CANCEL_JOB: u32 = 60u32
+priv const INSTALL_STARTER_SKILL: u32 = 61u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
@@ -1004,6 +1005,27 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
                 ok_html(blood_vibe.ui.render_settings_skills_modal()?)
             }
         }
+        INSTALL_STARTER_SKILL => {
+            let form: Map<str, str> = request_form(req)?
+            let starter_id: str = form_value(form, "starter_id")
+            if blood_vibe.skills_catalog.find_starter_skill(starter_id) is .Some(starter) {
+                let skill: blood_vibe.store.Skill = blood_vibe.store.Skill {
+                    id: "starter-${starter.id}",
+                    scope: "global",
+                    scope_id: "",
+                    name: starter.name.clone(),
+                    description: starter.description.clone(),
+                    body: starter.body.clone(),
+                    enabled: 0i64,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                }
+                if blood_vibe.store.get_skill(skill.id.clone())? is .None {
+                    let _ = blood_vibe.store.create_skill(skill)?
+                }
+            }
+            ok_html(blood_vibe.ui.render_settings_skills_modal()?)
+        }
         CREATE_PROVIDER => {
             let form: Map<str, str> = request_form(req)?
             let provider: blood_vibe.store.Provider = blood_vibe.store.Provider {
@@ -1356,6 +1378,7 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
         b.add(http.Method.Post, "/skills", CREATE_SKILL)?
         b.add(http.Method.Post, "/skills/{id}/toggle", TOGGLE_SKILL)?
         b.add(http.Method.Post, "/skills/{id}/delete", DELETE_SKILL)?
+        b.add(http.Method.Post, "/skills/install-starter", INSTALL_STARTER_SKILL)?
         b.add(http.Method.Post, "/providers", CREATE_PROVIDER)?
         b.add(http.Method.Post, "/providers/{id}/delete", DELETE_PROVIDER)?
         b.add(http.Method.Get, "/settings/providers/new", NEW_PROVIDER_FORM)?
