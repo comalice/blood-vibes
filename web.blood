@@ -343,6 +343,54 @@ pub fn render_shell(
             var stream = document.getElementById('chat-stream');
             if (stream) stream.scrollTop = stream.scrollHeight;
         }
+        function bvEscapeHtml(s) {
+            return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+        function bvOptimisticSend(form) {
+            if (!form) return;
+            var textarea = form.querySelector('textarea[name="prompt"]');
+            if (!textarea) return;
+            var text = (textarea.value || '').trim();
+            if (!text) return;
+            var stream = document.getElementById('chat-stream');
+            if (!stream) return;
+            var inner = stream.querySelector('.chat-stream-inner');
+            if (!inner) return;
+            var empty = inner.querySelector('.empty-conversation');
+            if (empty) empty.remove();
+            var userRow = document.createElement('div');
+            userRow.className = 'message-user-row optimistic-message';
+            userRow.innerHTML = '<div class="message-user-copy"><div class="message-role">You</div><div class="message-content">' + bvEscapeHtml(text) + '</div></div>';
+            inner.appendChild(userRow);
+            var thinking = document.createElement('div');
+            thinking.className = 'thinking-row';
+            thinking.textContent = 'blood-vibe · Thinking…';
+            inner.appendChild(thinking);
+            stream.scrollTop = stream.scrollHeight;
+        }
+        function bvAttachFile(relPath) {
+            var input = document.querySelector('.composer-input');
+            if (input) {
+                input.value = (input.value || '') + '@' + relPath + ' ';
+                input.focus();
+            }
+            var modal = document.getElementById('modal-root');
+            if (modal) modal.innerHTML = '';
+        }
+        function bvFilterList(input) {
+            var q = (input.value || '').toLowerCase().trim();
+            var scope = input.closest('.attach-picker') || document;
+            var rows = scope.querySelectorAll('[data-file-path]');
+            var shown = 0;
+            for (var i = 0; i < rows.length; i++) {
+                var path = (rows[i].getAttribute('data-file-path') || '').toLowerCase();
+                var match = !q || path.indexOf(q) !== -1;
+                rows[i].style.display = match ? '' : 'none';
+                if (match) shown++;
+            }
+            var empty = scope.querySelector('.attach-empty');
+            if (empty) empty.style.display = shown === 0 ? '' : 'none';
+        }
         document.addEventListener('DOMContentLoaded', function() { bvInitTheme(); bvScrollChatBottom(); });
         document.body.addEventListener('htmx:afterSwap', function(e) {
             if (!e.detail || !e.detail.target) return;

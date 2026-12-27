@@ -640,3 +640,188 @@ test "POST sessions chat injects resolved project skills into the system prompt"
         assert request_body.contains("Run the full test suite")
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 1: job drawer, cancel, approval continuation, workflow task binding
+// ---------------------------------------------------------------------------
+
+priv fn seed_job(id: str, status: str, log_path: str) -> blood_vibe.store.Job {
+    blood_vibe.store.Job {
+        id: id.clone(),
+        project_id: "project-1",
+        session_id: "session-1",
+        group_name: "build",
+        argv_json: "[\"sh\",\"-c\",\"make test\"]",
+        cwd: "/work/alpha",
+        status: status.clone(),
+        exit_code: 0i64,
+        log_path: log_path.clone(),
+        wake_prompt: "",
+        created_at: 1i64,
+        finished_at: 0i64,
+    }
+}
+
+@derive(std.Json)
+priv struct ApprovalEdit {
+    edit_type: str
+    anchor: str
+    end_anchor: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct ApprovalEditFile {
+    path: str
+    edits: Vec<ApprovalEdit>
+}
+
+test "GET drawer job reads the real log contents and offers Stop job" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        std.sys.Fs.make_dir_all("/logs")?
+        std.sys.write_text("/logs/job-1.log", "line one\nline two\n")?
+        let _ = blood_vibe.store.create_job(seed_job("job-1", "running", "/logs/job-1.log"))?
+
+        let response: http.Response = http.call(.Get, "/drawer/job/job-1")
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("line one")
+        assert body.contains("line two")
+        assert body.contains("make test")
+        assert body.contains("hx-trigger=\"every 2s\"")
+        assert body.contains("hx-post=\"/jobs/job-1/cancel\"")
+        assert body.contains("Stop job")
+    }
+}
+
+test "POST jobs cancel stops the job and removes the auto-refresh controls" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_job(seed_job("job-1", "running", ""))?
+
+        let response: http.Response = http.call(
+            .Post,
+            "/jobs/job-1/cancel",
+            "Content-Type: application/x-www-form-urlencoded",
+            "",
+        )
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("cancelled")
+        assert !body.contains("hx-trigger=\"every 2s\"")
+        assert !body.contains("Stop job")
+        let stored: Option<blood_vibe.store.Job> = blood_vibe.store.get_job("job-1")?
+        assert stored is .Some(job) && job.status == "cancelled"
+    }
+}
+
+test "POST workflows launch binds the task and session into the run context" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+
+        let launch: http.Response = http.call(
+            .Post,
+            "/workflows/launch",
+            "Content-Type: application/x-www-form-urlencoded",
+            "project_id=project-1&session_id=session-1&workflow_id=diagnose-implement-review&task=Fix+the+bug",
+        )
+        assert launch.status == 200u16
+        let runs: Vec<blood_vibe.store.WorkflowRun> = blood_vibe.store.list_workflow_runs()?
+        assert runs.len() == 1u64
+        assert runs[0].session_id == "session-1"
+        assert runs[0].context_json.contains("input.task")
+        assert runs[0].context_json.contains("Fix the bug")
+
+        let drawer: http.Response = http.call(.Get, "/workflows?project_id=project-1&session_id=session-1")
+        let drawer_body: str = response_text(drawer)
+        assert drawer_body.contains("name=\"session_id\" value=\"session-1\"")
+        assert drawer_body.contains("name=\"task\"")
+    }
+}
+
+test "POST approvals approve resumes the agent when the last approval clears" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_provider(seed_provider())?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "project-1", "Alpha chat"))?
+        std.sys.Fs.make_dir_all("/work/alpha")?
+        std.sys.write_text("/work/alpha/note.txt", "old\nkeep\n")?
+
+        let anchor: str = blood_vibe.tools_fs.format_anchor(1u64, "old")
+        let payload: str = std.json.encode<ApprovalEditFile>(ApprovalEditFile {
+            path: "note.txt",
+            edits: [ApprovalEdit {
+                edit_type: "replace",
+                anchor: anchor.clone(),
+                end_anchor: anchor.clone(),
+                text: "new",
+            }],
+        })
+        let approval: blood_vibe.store.PendingApproval = blood_vibe.store.PendingApproval {
+            id: "pa-1",
+            session_id: "session-1",
+            project_id: "project-1",
+            kind: "edit",
+            summary: "Edit note.txt",
+            diff_or_cmd: "--- a/note.txt\n+++ b/note.txt\n-old\n+new\n",
+            payload_json: payload,
+            status: "pending",
+            created_at: 1i64,
+        }
+        let _ = blood_vibe.store.create_pending_approval(approval)?
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"continued after approval\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        let response: http.Response = http.call(
+            .Post,
+            "/approvals/pa-1/approve",
+            "Content-Type: application/x-www-form-urlencoded",
+            "",
+        )
+        assert response.status == 200u16
+        let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session("session-1")?
+        let has_continuation: bool = false
+        for message in messages {
+            if message.role == "assistant" && message.content == "continued after approval" {
+                has_continuation = true
+            }
+        }
+        assert has_continuation
+        let pending: Vec<blood_vibe.store.PendingApproval> = blood_vibe.store.list_pending_approvals_by_session("session-1")?
+        assert pending.len() == 1u64 && pending[0].status == "approved"
+    }
+}

@@ -308,7 +308,10 @@ test "render_session_stage renders toggles, messages, inline approval, and compo
         assert html.contains("/files/attach?project_id=p-1")
         assert html.contains("hx-disabled-elt=\"find button[type='submit'], find textarea\"")
         assert html.contains("htmx-indicator")
-        assert html.contains("hx-post=\"/sessions/s-1/stop\" hx-target=\"#center-stage\"")
+        assert html.contains("class=\"button button-secondary stop-button\"")
+        assert html.contains("htmx.trigger(this.closest('form'), 'htmx:abort')")
+        assert html.contains("hx-on::before-request=\"bvOptimisticSend(this)\"")
+        assert html.contains("hx-get=\"/workflows?project_id=p-1&session_id=s-1\"")
 
         let settings_html: str = render_session_settings_modal("s-1")?
         assert settings_html.contains("hx-post=\"/sessions/s-1/toggles\"")
@@ -382,6 +385,11 @@ test "render_alerts_drawer lists alerts and app-wide pending approvals" {
         assert html.contains("Job finished")
         assert html.contains("build done")
         assert html.contains("hx-post=\"/alerts/read-all\"")
+        assert html.contains("tool-pill")
+        assert html.contains("src/main.blood")
+        assert html.contains("View in chat")
+        assert html.contains("hx-get=\"/sessions/s-1\"")
+        assert html.contains("classList.remove('drawer-open')")
         assert html.contains("hx-post=\"/approvals/pa-1/approve\"")
         assert html.contains("hx-post=\"/approvals/pa-1/reject\"")
     }
@@ -633,5 +641,85 @@ test "render_project_settings_modal includes stored and disk project skills" {
         assert html.contains("name=\"scope_id\" value=\"p-1\"")
         assert html.contains("name=\"return_to\" value=\"project\"")
         assert html.contains("hx-post=\"/skills\" hx-target=\"#modal-root\"")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1: diff hunks, approval kinds, attach picker, workflow binding
+// ---------------------------------------------------------------------------
+
+test "render_diff_body tracks hunk line numbers and renders dividers" {
+    let diff: str = "--- a/src/main.blood\n+++ b/src/main.blood\n@@ -10,2 +20,3 @@ section\n context\n-old\n+new\n+added\n"
+    let html: str = render_diff_body(diff)
+    assert html.contains("diff-hunk")
+    assert html.contains("@@ -10,2 +20,3 @@ section")
+    assert html.contains("diff-meta")
+    assert html.contains(">10</span>")
+    assert html.contains(">11</span>")
+    assert html.contains(">21</span>")
+    assert html.contains(">22</span>")
+}
+
+test "render_session_stage renders a shell approval card distinct from an edit card" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
+        assert blood_vibe.store.create_session(make_session("s-1", "p-1", "Hello", "gpt-4o"))? == 1
+        let shell: blood_vibe.store.PendingApproval = make_pending("pa-shell", "s-1")
+        shell.kind = "shell"
+        shell.summary = "Run shell command"
+        shell.diff_or_cmd = "rm -rf build && make test"
+        assert blood_vibe.store.create_pending_approval(shell)? == 1
+
+        let html: str = render_session_stage("s-1")?
+        assert html.contains("Proposed shell command")
+        assert html.contains("rm -rf build &amp;&amp; make test")
+        assert html.contains("shell command · awaits approval")
+        assert html.contains("Approve &amp; Run")
+        assert !html.contains("· Proposed edit")
+        assert html.contains("hx-post=\"/approvals/pa-shell/reject\"")
+        assert html.contains("hx-post=\"/approvals/pa-shell/approve\"")
+    }
+}
+
+test "render_attach_file_modal lists real files with a live filter" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.write_text("/proj/src/main.blood", "a\n")?
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/proj"))? == 1
+
+        let html: str = render_attach_file_modal("p-1")?
+        assert html.contains("Filter files...")
+        assert html.contains("bvFilterList(this)")
+        assert html.contains("src/main.blood")
+        assert html.contains("bvAttachFile('src/main.blood')")
+
+        let general: str = render_attach_file_modal("")?
+        assert general.contains("General chats")
+        assert !general.contains("bvAttachFile")
+    }
+}
+
+test "render_rail_runs_for binds task and session into launch forms" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
+        let html: str = render_rail_runs_for("p-1", "s-9")?
+        assert html.contains("name=\"task\"")
+        assert html.contains("Task for {{input.task}}...")
+        assert html.contains("name=\"session_id\" value=\"s-9\"")
+    }
+}
+
+test "render_file_drawer offers Attach to chat" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/note.txt", "hi\n")?
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/proj"))? == 1
+        let html: str = render_file_drawer("p-1", "note.txt")?
+        assert html.contains("Attach to chat")
+        assert html.contains("bvAttachFile('note.txt')")
     }
 }

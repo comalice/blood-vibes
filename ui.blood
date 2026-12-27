@@ -113,13 +113,51 @@ priv fn checked_attr(value: i64) -> str {
     }
 }
 
-/// Renders a unified diff with stable line numbers and Figma diff rows.
+/// Parses the starting line number for one side of a `@@ -old +new @@` hunk
+/// header. Tokens without a leading sign or with unparsable numbers default to
+/// line 1 so malformed diffs still render.
+priv fn parse_hunk_number(token: str, sign: str) -> i64 {
+    if !token.starts_with(sign) {
+        return 1i64
+    }
+    let rest: str = token[1..token.len()].clone()
+    let numeric: str = try {
+        let comma: u64 = rest.find(",")?
+        rest[0..comma].clone()
+    } catch {
+        _ => rest,
+    }
+    let parsed: u64 = std.num.parse_u64(numeric) ?? 1u64
+    parsed.to_i64()
+}
+
+/// Escapes only what a single-quoted JavaScript string embedded in an HTML
+/// attribute needs before `escape_html` is applied.
+priv fn js_quote(s: str) -> str {
+    s.replace("\\", "\\\\").replace("'", "\\'")
+}
+
+/// Renders a unified diff with stable line numbers and Figma diff rows. Hunk
+/// headers reset the counters to their real starting lines and render as compact
+/// dividers; `---`/`+++` file headers render muted without line numbers.
 priv fn render_diff_body(diff: str) -> str {
     let out: str = ""
     let old_line: i64 = 1i64
     let new_line: i64 = 1i64
+    let have_hunk: bool = false
     for line in diff.lines() {
-        if line.starts_with("+++") || line.starts_with("---") {
+        if line.starts_with("@@") {
+            let tokens: Vec<str> = line.split(" ")
+            if tokens.len() >= 3u64 {
+                old_line = parse_hunk_number(tokens[1], "-")
+                new_line = parse_hunk_number(tokens[2], "+")
+            }
+            have_hunk = true
+            out.push("<div class=\"diff-hunk\">${blood_vibe.escape_html(line)}</div>")
+            continue
+        }
+        if !have_hunk && (line.starts_with("---") || line.starts_with("+++")) {
+            out.push("<div class=\"diff-meta\">${blood_vibe.escape_html(line)}</div>")
             continue
         }
         let class_name: str = "diff-context"
@@ -569,6 +607,13 @@ pub fn render_rail_files(project_id: str) -> str needs { sql.Db, std.sys.Fs } fa
 // ---------------------------------------------------------------------------
 
 pub fn render_rail_runs(project_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    render_rail_runs_for(project_id, "")?
+}
+
+/// Renders the workflow launch forms for the active project/session and lists
+/// runs, jobs and schedules. `session_id` is carried into each launch so the
+/// resulting run stays bound to the chatting session.
+pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let project: Option<blood_vibe.store.Project> = if project_id.is_empty() {
         let projects: Vec<blood_vibe.store.Project> = blood_vibe.store.list_archived_projects(0i64)?
         if projects.is_empty() {
@@ -613,6 +658,7 @@ pub fn render_rail_runs(project_id: str) -> str needs { sql.Db, std.sys.Fs } fai
         out.push("<p class=\"empty-state\">No workflows.</p>")
     } else {
         out.push("<ul class=\"rail-list\">")
+        let safe_session_id: str = blood_vibe.escape_html(session_id)
         for wf in workflows {
             let safe_wf_id: str = blood_vibe.escape_html(wf.id)
             let safe_wf_name: str = blood_vibe.escape_html(wf.name)
@@ -620,7 +666,9 @@ pub fn render_rail_runs(project_id: str) -> str needs { sql.Db, std.sys.Fs } fai
             out.push("<span class=\"rail-label\">${safe_wf_name}</span> ")
             out.push("<form style=\"display:inline\" hx-post=\"/workflows/launch\" hx-target=\"#drawer-content\">")
             out.push("<input type=\"hidden\" name=\"project_id\" value=\"${safe_pid}\">")
+            out.push("<input type=\"hidden\" name=\"session_id\" value=\"${safe_session_id}\">")
             out.push("<input type=\"hidden\" name=\"workflow_id\" value=\"${safe_wf_id}\">")
+            out.push("<input class=\"input workflow-task-input\" type=\"text\" name=\"task\" placeholder=\"Task for {{input.task}}...\">")
             out.push("<button type=\"submit\" class=\"button button-small button-primary\" onclick=\"${DRAWER_OPEN}\">${play_icon}<span>Run</span></button>")
             out.push("</form>")
             out.push("</li>")
@@ -926,7 +974,7 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     out.push("<button type=\"button\" class=\"button button-ghost model-button\" title=\"Session settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\"><span class=\"model-status-dot\"></span><span>${safe_model}</span></button>")
     out.push("<button type=\"button\" class=\"icon-button\" title=\"Move to project\" aria-label=\"Move chat to project\" hx-get=\"/sessions/${safe_id}/move-project\" hx-target=\"#modal-root\">${more_icon}</button>")
     out.push("<button type=\"button\" class=\"icon-button\" title=\"Chat settings\" aria-label=\"Chat settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\">${settings_icon}</button>")
-    out.push("<button type=\"button\" class=\"button button-secondary chat-workflow-button\" aria-label=\"Chat workflow\" hx-get=\"/workflows\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">${flow_icon}<span>Chat workflow</span></button>")
+    out.push("<button type=\"button\" class=\"button button-secondary chat-workflow-button\" aria-label=\"Chat workflow\" hx-get=\"/workflows?project_id=${safe_project_id}&session_id=${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">${flow_icon}<span>Chat workflow</span></button>")
     out.push("</div>")
     out.push("</header>")
 
@@ -973,16 +1021,29 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
             continue
         }
         let safe_pa_id: str = blood_vibe.escape_html(pa.id)
-        let safe_path: str = blood_vibe.escape_html(approval_path(pa.summary))
         let safe_kind: str = blood_vibe.escape_html(pa.kind)
-        out.push("<article class=\"diff-card\">")
-        out.push("<div class=\"diff-card-header\"><div class=\"diff-card-heading\"><span class=\"diff-icon\">${diff_icon}</span><h2 class=\"diff-card-title\">${safe_path}</h2><span class=\"diff-proposed muted\">· Proposed edit</span></div>")
-        out.push("<span class=\"approval-status status-pending\"><span class=\"status-dot\"></span>Needs approval</span></div>")
-        out.push("<div class=\"diff-card-body\" aria-label=\"Proposed unified diff\">${render_diff_body(pa.diff_or_cmd)}</div>")
-        out.push("<div class=\"diff-card-footer\"><span class=\"diff-summary muted\">${safe_kind} · unified diff</span><span class=\"diff-card-actions\">")
-        out.push("<button type=\"button\" class=\"button button-secondary\" hx-post=\"/approvals/${safe_pa_id}/reject\" hx-target=\"#center-stage\">Reject</button>")
-        out.push("<button type=\"button\" class=\"button button-primary\" hx-post=\"/approvals/${safe_pa_id}/approve\" hx-target=\"#center-stage\">${check_icon}<span>Approve</span></button>")
-        out.push("</span></div></article>")
+        if pa.kind == "shell" || pa.kind == "run_shell" {
+            let safe_cmd: str = blood_vibe.escape_html(pa.diff_or_cmd)
+            let shell_icon: str = blood_vibe.icon_sized("terminal", 16u64)
+            out.push("<article class=\"diff-card\">")
+            out.push("<div class=\"diff-card-header\"><div class=\"diff-card-heading\"><span class=\"diff-icon\">${shell_icon}</span><h2 class=\"diff-card-title\">Proposed shell command</h2></div>")
+            out.push("<span class=\"approval-status status-pending\"><span class=\"status-dot\"></span>Needs approval</span></div>")
+            out.push("<div class=\"diff-card-body\" aria-label=\"Proposed shell command\"><pre class=\"code-block\">${safe_cmd}</pre></div>")
+            out.push("<div class=\"diff-card-footer\"><span class=\"diff-summary muted\">shell command · awaits approval</span><span class=\"diff-card-actions\">")
+            out.push("<button type=\"button\" class=\"button button-secondary\" hx-post=\"/approvals/${safe_pa_id}/reject\" hx-target=\"#center-stage\">Reject</button>")
+            out.push("<button type=\"button\" class=\"button button-primary\" hx-post=\"/approvals/${safe_pa_id}/approve\" hx-target=\"#center-stage\">${check_icon}<span>Approve &amp; Run</span></button>")
+            out.push("</span></div></article>")
+        } else {
+            let safe_path: str = blood_vibe.escape_html(approval_path(pa.summary))
+            out.push("<article class=\"diff-card\">")
+            out.push("<div class=\"diff-card-header\"><div class=\"diff-card-heading\"><span class=\"diff-icon\">${diff_icon}</span><h2 class=\"diff-card-title\">${safe_path}</h2><span class=\"diff-proposed muted\">· Proposed edit</span></div>")
+            out.push("<span class=\"approval-status status-pending\"><span class=\"status-dot\"></span>Needs approval</span></div>")
+            out.push("<div class=\"diff-card-body\" aria-label=\"Proposed unified diff\">${render_diff_body(pa.diff_or_cmd)}</div>")
+            out.push("<div class=\"diff-card-footer\"><span class=\"diff-summary muted\">${safe_kind} · unified diff</span><span class=\"diff-card-actions\">")
+            out.push("<button type=\"button\" class=\"button button-secondary\" hx-post=\"/approvals/${safe_pa_id}/reject\" hx-target=\"#center-stage\">Reject</button>")
+            out.push("<button type=\"button\" class=\"button button-primary\" hx-post=\"/approvals/${safe_pa_id}/approve\" hx-target=\"#center-stage\">${check_icon}<span>Approve</span></button>")
+            out.push("</span></div></article>")
+        }
     }
 
     for run in active_runs {
@@ -1015,14 +1076,14 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     out.push("</div>")
     out.push("</section>")
 
-    out.push("<form class=\"composer\" hx-post=\"/sessions/${safe_id}/chat\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\" hx-disabled-elt=\"find button[type='submit'], find textarea\">")
+    out.push("<form class=\"composer\" hx-post=\"/sessions/${safe_id}/chat\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\" hx-disabled-elt=\"find button[type='submit'], find textarea\" hx-on::before-request=\"bvOptimisticSend(this)\">")
     out.push("<div class=\"composer-inner\"><div class=\"composer-box\">")
     out.push("<textarea class=\"composer-input\" name=\"prompt\" aria-label=\"Message\" placeholder=\"Ask anything or describe a change…\" onkeydown=\"if(event.key==='Enter'&amp;&amp;!event.shiftKey&amp;&amp;!event.isComposing){event.preventDefault();if(this.value.trim()){htmx.trigger(this.form,'submit');}}\"></textarea>")
     out.push("<div class=\"composer-toolbar\"><div class=\"composer-tools\">")
     out.push("<button type=\"button\" class=\"button button-ghost attach-button\" hx-get=\"/files/attach?project_id=${safe_project_id}\" hx-target=\"#modal-root\">${clip_icon}<span>Attach</span></button>")
     out.push("<span class=\"composer-hint\">Enter to send <span class=\"composer-hint-sep\">·</span> Shift+Enter for newline</span></div>")
     out.push("<div class=\"composer-actions\"><span class=\"htmx-indicator thinking-indicator\">Thinking…</span>")
-    out.push("<button type=\"button\" class=\"button button-secondary stop-button\" hx-post=\"/sessions/${safe_id}/stop\" hx-target=\"#center-stage\">${stop_icon}<span>Stop</span></button>")
+    out.push("<button type=\"button\" class=\"button button-secondary stop-button\" onclick=\"htmx.trigger(this.closest('form'), 'htmx:abort')\">${stop_icon}<span>Stop</span></button>")
     out.push("<button type=\"submit\" class=\"button button-primary send-button\">${arrow_icon}<span>Send</span></button>")
     out.push("</div></div></div></div></form>")
     out
@@ -1249,7 +1310,9 @@ pub fn render_file_drawer(project_id: str, rel_path: str) -> str needs { sql.Db,
         }
         .Some(proj) => {
             let safe_path: str = blood_vibe.escape_html(rel_path)
+            let safe_js_path: str = blood_vibe.escape_html(js_quote(rel_path))
             out.push("<h3 class=\"drawer-title monospace\">${safe_path}</h3>")
+            out.push("<button type=\"button\" class=\"button button-small button-secondary\" onclick=\"bvAttachFile('${safe_js_path}')\">Attach to chat</button>")
             let content: str = try {
                 blood_vibe.tools_fs.read_file(proj.root_path, rel_path, 1u64, 200u64, true)?
             } catch {
@@ -1263,6 +1326,54 @@ pub fn render_file_drawer(project_id: str, rel_path: str) -> str needs { sql.Db,
         }
     }
     out.push("</div>")
+    out
+}
+
+/// Renders the searchable file picker used by the composer's Attach button.
+/// General chats (or a missing project) get a clean explanation instead of a
+/// listing.
+pub fn render_attach_file_modal(project_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let close_icon: str = blood_vibe.icon("x")
+    let out: str = "<div class=\"modal-overlay\"><div class=\"modal-card attach-picker\">"
+    out.push("<div class=\"modal-header\"><h2 class=\"modal-title\">Attach a file</h2>")
+    out.push("<button type=\"button\" class=\"icon-button\" aria-label=\"Close\" onclick=\"document.getElementById('modal-root').innerHTML=''\">${close_icon}</button></div>")
+    out.push("<div class=\"modal-body\">")
+    let project: Option<blood_vibe.store.Project> = if project_id.is_empty() {
+        .None
+    } else {
+        blood_vibe.store.get_project(project_id.clone())?
+    }
+    match project {
+        .None => {
+            out.push("<p class=\"empty-state\">General chats aren’t attached to a project. Select a project, then mention <strong>@path</strong> in your message.</p>")
+        }
+        .Some(proj) => {
+            let listing: str = try {
+                blood_vibe.tools_fs.list_files(proj.root_path, [], true)?
+            } catch {
+                _ => "".clone(),
+            }
+            out.push("<input type=\"search\" class=\"input attach-filter\" placeholder=\"Filter files...\" oninput=\"bvFilterList(this)\" autocomplete=\"off\">")
+            let rows: str = ""
+            for line in listing.lines() {
+                if line.is_empty() || line.ends_with("/") {
+                    continue
+                }
+                let (path, _lines) = split_once(line, "\t")
+                let safe_path: str = blood_vibe.escape_html(path)
+                let safe_js: str = blood_vibe.escape_html(js_quote(path))
+                rows.push("<li class=\"rail-list-item\"><button type=\"button\" class=\"button button-ghost button-small monospace attach-file-row\" data-file-path=\"${safe_path}\" onclick=\"bvAttachFile('${safe_js}')\">${safe_path}</button></li>")
+            }
+            if rows.is_empty() {
+                out.push("<p class=\"empty-state\">No files found in this project.</p>")
+            } else {
+                out.push("<ul class=\"rail-list attach-list\">${rows}</ul>")
+            }
+        }
+    }
+    out.push("</div>")
+    out.push("<div class=\"modal-footer\"><button type=\"button\" class=\"button button-primary\" onclick=\"document.getElementById('modal-root').innerHTML=''\">Close</button></div>")
+    out.push("</div></div>")
     out
 }
 
@@ -1300,10 +1411,15 @@ pub fn render_alerts_drawer() -> str needs { sql.Db } fails { sql.Error } {
         out.push("<ul class=\"rail-list\">")
         for pa in approvals {
             let safe_id: str = blood_vibe.escape_html(pa.id)
+            let safe_session_id: str = blood_vibe.escape_html(pa.session_id)
             let safe_summary: str = blood_vibe.escape_html(pa.summary)
+            let safe_kind: str = blood_vibe.escape_html(pa.kind)
+            let safe_preview: str = blood_vibe.escape_html(pa.diff_or_cmd)
             out.push("<li class=\"rail-list-item\">")
             out.push("<div class=\"message-content\">${safe_summary}</div>")
+            out.push("<details class=\"tool-pill\"><summary><span class=\"tool-pill-name\">${safe_kind}</span><span class=\"tool-pill-meta\">preview</span></summary><div class=\"tool-pill-body\"><pre>${safe_preview}</pre></div></details>")
             out.push("<span class=\"card-actions\">")
+            out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/sessions/${safe_session_id}\" hx-target=\"#center-stage\" onclick=\"document.getElementById('app-shell').classList.remove('drawer-open')\">View in chat</button>")
             out.push("<button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/approvals/${safe_id}/approve\" hx-target=\"#drawer-content\">Approve</button>")
             out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/approvals/${safe_id}/reject\" hx-target=\"#drawer-content\">Reject</button>")
             out.push("</span>")

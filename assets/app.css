@@ -1668,6 +1668,23 @@ pre {
   white-space: pre;
 }
 
+.diff-hunk {
+  display: block;
+  padding: 2px 12px;
+  background: var(--surface-elevated);
+  color: var(--violet);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.diff-meta {
+  display: block;
+  padding: 2px 12px;
+  color: var(--text-muted);
+  opacity: 0.75;
+  font-size: 11.5px;
+}
+
 .diff-line-number {
   padding-right: 8px;
   text-align: right;
@@ -1755,6 +1772,41 @@ pre {
 .thinking-indicator {
   font-size: 12.5px;
   color: var(--violet);
+}
+
+.thinking-row {
+  display: flex;
+  padding: 4px 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+/* Stop replaces Send only while the composer request is in flight. */
+.stop-button {
+  display: none;
+}
+
+.composer.htmx-request .stop-button {
+  display: inline-flex;
+}
+
+.composer.htmx-request .send-button {
+  display: none;
+}
+
+.workflow-task-input {
+  max-width: 180px;
+  margin-left: 4px;
+}
+
+.attach-picker .attach-filter {
+  width: 100%;
+}
+
+.attach-picker .attach-file-row {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
 }
 
 .empty-conversation {

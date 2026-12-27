@@ -65,6 +65,7 @@ priv const SAVE_GENERAL_SETTINGS: u32 = 56u32
 priv const CREATE_SKILL: u32 = 57u32
 priv const TOGGLE_SKILL: u32 = 58u32
 priv const DELETE_SKILL: u32 = 59u32
+priv const CANCEL_JOB: u32 = 60u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
@@ -335,7 +336,21 @@ priv fn chat(
         ts,
     )?
     let _ = blood_vibe.store.touch_session(session.id.clone(), ts)?
+    run_agent_rounds(session, now_ns, ts)?
+}
 
+/// Bounded multi-round agent turn shared by new messages and post-approval
+/// continuation. Resolves the model and skills, records each assistant/tool
+/// message, and stops as soon as a tool call needs approval.
+priv fn run_agent_rounds(
+    session: blood_vibe.store.Session,
+    now_ns: i64,
+    start_ts: i64,
+) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Process, http.Client }
+    fails { sql.Error }
+{
+    let ts: i64 = start_ts
     let selection: Option<ModelSelection> = resolve_chat_model(session.clone())?
     let .Some(selection) = selection else {
         record_message(
@@ -462,18 +477,37 @@ priv fn chat(
     session_response(session.id.clone())?
 }
 
-priv fn resolve_approval(
+/// Resolves an approval and, when it was the last one blocking the session,
+/// resumes the agent so it can inspect the tool result and finish its reply.
+priv fn resolve_approval_route(
     req: http.Request,
     approval_id: str,
     approve: bool,
+    now_ns: i64,
     now_ms: i64,
-) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Process } fails { sql.Error } {
+) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Process, http.Client }
+    fails { sql.Error }
+{
     let found: Option<blood_vibe.store.PendingApproval> = blood_vibe.store.get_pending_approval(approval_id.clone())?
     let session_id: str = match found {
         .Some(approval) => approval.session_id.clone(),
         .None => "".clone(),
     }
-    let _ = blood_vibe.agent.resolve_approval(approval_id, approve, now_ms)
+    let outcome: blood_vibe.agent.ToolOutcome = blood_vibe.agent.resolve_approval(approval_id, approve, now_ms)
+    let succeeded: bool = match outcome {
+        .Completed(_) => true,
+        _ => false,
+    }
+    if approve && succeeded && !session_id.is_empty() {
+        let remaining: Vec<blood_vibe.store.PendingApproval> = blood_vibe.store.list_pending_approvals_by_session(session_id.clone())?
+        if remaining.is_empty() {
+            let found_session: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id.clone())?
+            if found_session is .Some(session) {
+                let _ = run_agent_rounds(session, now_ns, now_ms)?
+            }
+        }
+    }
     let target: str = req.header("hx-target") ?? ""
     if target == "drawer-content" || session_id.is_empty() {
         ok_html(blood_vibe.ui.render_alerts_drawer()?)
@@ -596,7 +630,16 @@ priv fn launch_workflow(req: http.Request, now_ns: i64, now_ms: i64) -> http.Res
         return http.Response.status(404u16)
     }
     let context: str = form_value(form, "context_json")
-    let initial_context: str = if context.trim().is_empty() { "{}".clone() } else { context }
+    let task: str = form_value(form, "task").trim()
+    let initial_context: str = if !task.is_empty() {
+        let ctx: Map<str, str> = Map.new()
+        ctx.insert("input.task".clone(), task.clone())
+        std.json.encode<Map<str, str>>(ctx)
+    } else if context.trim().is_empty() {
+        "{}".clone()
+    } else {
+        context
+    }
     let run: blood_vibe.store.WorkflowRun = blood_vibe.runs.workflow_launch(
         new_id("workflow", now_ns),
         project_id,
@@ -638,21 +681,54 @@ priv fn send_workflow_event(run_id: str, event: str, now_ms: i64) -> http.Respon
     ok_html(blood_vibe.ui.render_workflow_drawer(run_id)?)
 }
 
-priv fn job_drawer(job_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// Reads a job's captured log from disk, tolerating missing files and bad UTF-8.
+priv fn read_job_log(log_path: str) -> str needs { std.sys.Fs } {
+    if log_path.is_empty() {
+        return "".clone()
+    }
+    try {
+        std.sys.Fs.read_text(log_path.clone())?
+    } catch {
+        _ => "".clone(),
+    }
+}
+
+priv fn job_drawer(job_id: str) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let found: Option<blood_vibe.store.Job> = blood_vibe.store.get_job(job_id)?
-    let out: str = "<div class=\"drawer-section\">"
+    let out: str = ""
     match found {
-        .None => out.push("<p class=\"empty-state\">Job not found.</p>"),
+        .None => out.push("<div class=\"drawer-section\"><p class=\"empty-state\">Job not found.</p></div>"),
         .Some(job) => {
-            out.push("<h3 class=\"drawer-title\">${blood_vibe.escape_html(job.group_name)}</h3>")
-            out.push("<p><span class=\"badge\">${blood_vibe.escape_html(job.status)}</span></p>")
+            let safe_id: str = blood_vibe.escape_html(job.id)
+            let running: bool = job.status == "running"
+            let refresh: str = if running {
+                " hx-get=\"/drawer/job/${safe_id}\" hx-trigger=\"every 2s\" hx-swap=\"outerHTML\""
+            } else {
+                "".clone()
+            }
+            out.push("<div class=\"drawer-section\" id=\"job-drawer\"${refresh}>")
+            out.push("<div class=\"drawer-header\"><h3 class=\"drawer-title\">${blood_vibe.escape_html(job.group_name)}</h3><span class=\"badge\">${blood_vibe.escape_html(job.status)}</span></div>")
+            out.push("<div class=\"field\"><span class=\"field-label\">Command</span><pre class=\"code-block\">${blood_vibe.escape_html(job.argv_json)}</pre></div>")
             out.push("<div class=\"field\"><span class=\"field-label\">Working directory</span><pre class=\"code-block\">${blood_vibe.escape_html(job.cwd)}</pre></div>")
-            out.push("<div class=\"field\"><span class=\"field-label\">Log</span><pre class=\"code-block\">${blood_vibe.escape_html(job.log_path)}</pre></div>")
+            let log_content: str = read_job_log(job.log_path.clone())
+            let display_log: str = if log_content.is_empty() { "(no log output yet)".clone() } else { log_content }
+            out.push("<div class=\"field\"><span class=\"field-label\">Log</span><pre class=\"code-block\">${blood_vibe.escape_html(display_log)}</pre></div>")
             out.push("<p class=\"muted\">Exit code: ${job.exit_code}</p>")
+            if running {
+                out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/jobs/${safe_id}/cancel\" hx-target=\"#drawer-content\">Stop job</button>")
+            }
+            out.push("</div>")
         }
     }
-    out.push("</div>")
     ok_html(out)
+}
+
+priv fn cancel_job(job_id: str, now_ms: i64) -> http.Response
+    needs { sql.Db, std.sys.Fs }
+    fails { sql.Error, blood_vibe.runs.RunsError }
+{
+    let _ = blood_vibe.runs.job_cancel(job_id.clone(), now_ms)?
+    job_drawer(job_id)?
 }
 
 priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
@@ -1033,8 +1109,8 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         }
         SESSION_AUTOTITLE => autotitle_session(req.param(0u64) ?? "", now_ms)?,
         SESSION_CHAT => chat(req, req.param(0u64) ?? "", now_ns, now_ms)?,
-        APPROVE => resolve_approval(req, req.param(0u64) ?? "", true, now_ms)?,
-        REJECT => resolve_approval(req, req.param(0u64) ?? "", false, now_ms)?,
+        APPROVE => resolve_approval_route(req, req.param(0u64) ?? "", true, now_ns, now_ms)?,
+        REJECT => resolve_approval_route(req, req.param(0u64) ?? "", false, now_ns, now_ms)?,
         FILE_DRAWER => {
             let query: Map<str, str> = request_query(req)?
             ok_html(blood_vibe.ui.render_file_drawer(
@@ -1050,7 +1126,13 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             let _ = blood_vibe.store.mark_all_alerts_read()?
             ok_html(blood_vibe.ui.render_alerts_drawer()?)
         }
-        WORKFLOWS => ok_html(blood_vibe.ui.render_rail_runs("")?),
+        WORKFLOWS => {
+            let query: Map<str, str> = request_query(req)?
+            ok_html(blood_vibe.ui.render_rail_runs_for(
+                form_value(query, "project_id"),
+                form_value(query, "session_id"),
+            )?)
+        }
         LAUNCH_WORKFLOW => launch_workflow(req, now_ns, now_ms)?,
         WORKFLOW_DRAWER => ok_html(blood_vibe.ui.render_workflow_drawer(req.param(0u64) ?? "")?),
         WORKFLOW_STEP => step_workflow(req.param(0u64) ?? "", now_ms)?,
@@ -1061,14 +1143,13 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             ok_html(blood_vibe.ui.render_memory_drawer(req.param(0u64) ?? "", offset))
         }
         JOB_DRAWER => job_drawer(req.param(0u64) ?? "")?,
+        CANCEL_JOB => cancel_job(req.param(0u64) ?? "", now_ms)?,
         WORKFLOW_APPROVE => send_workflow_event(req.param(0u64) ?? "", "approve", now_ms)?,
         WORKFLOW_REJECT => send_workflow_event(req.param(0u64) ?? "", "reject", now_ms)?,
         WORKFLOW_CANCEL => send_workflow_event(req.param(0u64) ?? "", "cancel", now_ms)?,
         ATTACH_FILE => {
             let query: Map<str, str> = request_query(req)?
-            let project_id: str = blood_vibe.escape_html(form_value(query, "project_id"))
-            let close_icon: str = blood_vibe.icon("x")
-            ok_html("<div class=\"modal-overlay\"><div class=\"modal-card\"><div class=\"modal-header\"><h2 class=\"modal-title\">Attach a file</h2><button type=\"button\" class=\"icon-button\" aria-label=\"Close\" onclick=\"document.getElementById('modal-root').innerHTML=''\">${close_icon}</button></div><div class=\"modal-body\"><p>Mention a project-relative path with <strong>@path</strong> in your next message.</p><p class=\"muted monospace\">${project_id}</p></div><div class=\"modal-footer\"><button type=\"button\" class=\"button button-primary\" onclick=\"document.getElementById('modal-root').innerHTML=''\">Close</button></div></div></div>")
+            ok_html(blood_vibe.ui.render_attach_file_modal(form_value(query, "project_id"))?)
         }
         STOP_SESSION => session_response(req.param(0u64) ?? "")?,
         GENERAL_CHAT => {
@@ -1146,6 +1227,7 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
         b.add(http.Method.Post, "/workflows/{id}/event/{event}", WORKFLOW_EVENT)?
         b.add(http.Method.Get, "/drawer/memory/{id}", MEMORY_DRAWER)?
         b.add(http.Method.Get, "/drawer/job/{id}", JOB_DRAWER)?
+        b.add(http.Method.Post, "/jobs/{id}/cancel", CANCEL_JOB)?
         b.add(http.Method.Post, "/workflows/{id}/approve", WORKFLOW_APPROVE)?
         b.add(http.Method.Post, "/workflows/{id}/reject", WORKFLOW_REJECT)?
         b.add(http.Method.Post, "/workflows/{id}/cancel", WORKFLOW_CANCEL)?
