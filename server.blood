@@ -180,6 +180,31 @@ priv fn session_response(session_id: str) -> http.Response needs { sql.Db } fail
     ok_html(blood_vibe.ui.render_session_stage(session_id)?)
 }
 
+priv fn rail_chats_oob(project_id: str, show_archived: bool) -> str needs { sql.Db } fails { sql.Error } {
+    let content: str = blood_vibe.ui.render_rail_chats_view(project_id, show_archived)?
+    "<div id=\"rail-content\" hx-swap-oob=\"innerHTML\">${content}</div>"
+}
+
+priv fn project_context_oob(project_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    blood_vibe.ui.render_project_context(project_id)?.replace(
+        "<section ",
+        "<section hx-swap-oob=\"outerHTML:#project-context\" ",
+    )
+}
+
+priv fn session_response_with_rail(session_id: str, project_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let stage: str = blood_vibe.ui.render_session_stage(session_id)?
+    let rail: str = rail_chats_oob(project_id, false)?
+    ok_html("${stage}${rail}")
+}
+
+priv fn project_response_with_context(project_id: str) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let stage: str = blood_vibe.ui.render_project_stage(project_id)?
+    let context: str = project_context_oob(project_id)?
+    let rail: str = rail_chats_oob(project_id, false)?
+    ok_html("${stage}${context}${rail}")
+}
+
 priv struct ModelSelection {
     provider: blood_vibe.store.Provider
     model: str
@@ -622,6 +647,7 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         ASSET => blood_vibe.static_asset_response(req.param(0u64) ?? ""),
         SHELL => {
             let active_sessions: Vec<blood_vibe.store.Session> = blood_vibe.store.list_active_sessions()?
+            let project_id: str = if active_sessions.is_empty() { "" } else { active_sessions[0].project_id.clone() }
             let center_html: str = if active_sessions.is_empty() {
                 blood_vibe.ui.render_welcome_stage()
             } else {
@@ -630,7 +656,9 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             ok_html(blood_vibe.render_shell(
                 "blood-vibe",
                 "chats",
-                blood_vibe.ui.render_rail_chats("")?,
+                project_id,
+                blood_vibe.ui.render_project_context(project_id)?,
+                blood_vibe.ui.render_rail_chats(project_id)?,
                 center_html,
                 blood_vibe.store.count_unread_alerts()?,
             ))
@@ -681,8 +709,8 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
                 last_opened_at: 0i64,
                 archived: 0i64,
             }
-            let _ = blood_vibe.store.create_project(project)?
-            ok_html(blood_vibe.ui.render_rail_projects()?)
+            let _ = blood_vibe.store.create_project(project.clone())?
+            project_response_with_context(project.id)?
         }
         SETTINGS => {
             let query: Map<str, str> = request_query(req)?
@@ -799,29 +827,36 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             if !project_id.is_empty() {
                 let _ = blood_vibe.store.touch_project_opened(project_id, now_ms)?
             }
-            session_response(session.id.clone())?
+            session_response_with_rail(session.id.clone(), project_id)?
         }
         SESSION_ARCHIVE => {
             let session_id: str = req.param(0u64) ?? ""
+            let form: Map<str, str> = request_form(req)?
+            let project_id: str = form_value(form, "project_id")
             let updated: i64 = blood_vibe.store.set_session_archived(session_id, 1i64, now_ms)?
             if updated == 0i64 {
                 return http.Response.status(404u16)
             }
-            ok_html(blood_vibe.ui.render_rail_chats("")?)
+            ok_html(blood_vibe.ui.render_rail_chats_view(project_id, false)?)
         }
         SESSION_UNARCHIVE => {
             let session_id: str = req.param(0u64) ?? ""
+            let form: Map<str, str> = request_form(req)?
+            let project_id: str = form_value(form, "project_id")
             let updated: i64 = blood_vibe.store.set_session_archived(session_id, 0i64, now_ms)?
             if updated == 0i64 {
                 return http.Response.status(404u16)
             }
-            ok_html(blood_vibe.ui.render_rail_chats_view("", true)?)
+            ok_html(blood_vibe.ui.render_rail_chats_view(project_id, true)?)
         }
         SESSION_DELETE => {
             let session_id: str = req.param(0u64) ?? ""
+            let form: Map<str, str> = request_form(req)?
+            let project_id: str = form_value(form, "project_id")
+            let show_archived: bool = form_value(form, "archived") == "1"
             let _ = blood_vibe.store.delete_messages_by_session(session_id.clone())?
             let _ = blood_vibe.store.delete_session(session_id)?
-            ok_html(blood_vibe.ui.render_rail_chats("")?)
+            ok_html(blood_vibe.ui.render_rail_chats_view(project_id, show_archived)?)
         }
         SESSION_SETTINGS => ok_html(blood_vibe.ui.render_session_settings_modal(req.param(0u64) ?? "")?),
         MOVE_PROJECT_MODAL => ok_html(blood_vibe.ui.render_move_project_modal(req.param(0u64) ?? "")?),
@@ -853,8 +888,11 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             } else {
                 form_value(form, "project_id")
             }
-            let _ = blood_vibe.store.update_session_project(session_id.clone(), target_project_id, now_ms)?
-            session_response(session_id)?
+            let _ = blood_vibe.store.update_session_project(session_id.clone(), target_project_id.clone(), now_ms)?
+            let stage: str = blood_vibe.ui.render_session_stage(session_id)?
+            let rail: str = rail_chats_oob(target_project_id.clone(), false)?
+            let context: str = project_context_oob(target_project_id)?
+            ok_html("${stage}${rail}${context}")
         }
         SESSION_RENAME => {
             let session_id: str = req.param(0u64) ?? ""
@@ -866,7 +904,14 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             }
             ok_html(blood_vibe.ui.render_session_settings_modal(session_id)?)
         }
-        PROJECT_STAGE => ok_html(blood_vibe.ui.render_project_stage(req.param(0u64) ?? "")?),
+        PROJECT_STAGE => {
+            let project_id: str = req.param(0u64) ?? ""
+            if project_id == "general" {
+                ok_html(blood_vibe.ui.render_project_stage("")?)
+            } else {
+                ok_html(blood_vibe.ui.render_project_stage(project_id)?)
+            }
+        }
         PROJECT_SETTINGS => ok_html(blood_vibe.ui.render_project_settings_modal(req.param(0u64) ?? "")?),
         PROJECT_SAVE_SETTINGS => {
             let project_id: str = req.param(0u64) ?? ""
@@ -883,7 +928,9 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             if updated == 0i64 {
                 return http.Response.status(404u16)
             }
-            ok_html(blood_vibe.ui.render_project_settings_modal(project_id)?)
+            let modal: str = blood_vibe.ui.render_project_settings_modal(project_id.clone())?
+            let context: str = project_context_oob(project_id)?
+            ok_html("${modal}${context}")
         }
         PROJECT_ARCHIVE => {
             let project_id: str = req.param(0u64) ?? ""
@@ -951,7 +998,8 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         ATTACH_FILE => {
             let query: Map<str, str> = request_query(req)?
             let project_id: str = blood_vibe.escape_html(form_value(query, "project_id"))
-            ok_html("<div class=\"modal-overlay\"><div class=\"modal-card\"><div class=\"modal-header\"><h2 class=\"modal-title\">Attach a file</h2><button type=\"button\" class=\"icon-button\" aria-label=\"Close\" onclick=\"document.getElementById('modal-root').innerHTML=''\">×</button></div><div class=\"modal-body\"><p>Mention a project-relative path with <strong>@path</strong> in your next message.</p><p class=\"muted monospace\">${project_id}</p></div><div class=\"modal-footer\"><button type=\"button\" class=\"button button-primary\" onclick=\"document.getElementById('modal-root').innerHTML=''\">Close</button></div></div></div>")
+            let close_icon: str = blood_vibe.icon("x")
+            ok_html("<div class=\"modal-overlay\"><div class=\"modal-card\"><div class=\"modal-header\"><h2 class=\"modal-title\">Attach a file</h2><button type=\"button\" class=\"icon-button\" aria-label=\"Close\" onclick=\"document.getElementById('modal-root').innerHTML=''\">${close_icon}</button></div><div class=\"modal-body\"><p>Mention a project-relative path with <strong>@path</strong> in your next message.</p><p class=\"muted monospace\">${project_id}</p></div><div class=\"modal-footer\"><button type=\"button\" class=\"button button-primary\" onclick=\"document.getElementById('modal-root').innerHTML=''\">Close</button></div></div></div>")
         }
         STOP_SESSION => session_response(req.param(0u64) ?? "")?,
         GENERAL_CHAT => {

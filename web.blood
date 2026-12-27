@@ -9,27 +9,123 @@ pub fn escape_html(s: str) -> str {
         .replace("'", "&#39;")
 }
 
-priv fn rail_tab(active_tab: str, tab: str, icon: str, label: str, route: str) -> str {
+/// Path data shared by every inline icon. These are the exact 24px-grid paths
+/// from the Figma design; `icon_sized` supplies the common 1.65px stroke.
+priv fn icon_path(name: str) -> str {
+    if name == "terminal" {
+        "M3 5h18v14H3zM7 9l3 3-3 3m6 0h4"
+    } else if name == "panel" {
+        "M3 5h18v14H3zM9 5v14"
+    } else if name == "chat" {
+        "M4 4h16v12H9l-5 4V4z"
+    } else if name == "project" {
+        "M3 7h7l2 2h9v10H3zV5h6l2 2"
+    } else if name == "file" {
+        "M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"
+    } else if name == "runs" {
+        "M4 12h4l3-7 3 14 3-7h3"
+    } else if name == "search" {
+        "M16 16l4 4M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0z"
+    } else if name == "plus" {
+        "M12 5v14M5 12h14"
+    } else if name == "chevron" {
+        "m9 6 6 6-6 6"
+    } else if name == "down" {
+        "m6 9 6 6 6-6"
+    } else if name == "branch" {
+        "M6 6v12m0-5h6a6 6 0 0 0 6-6M4 4h4v4H4zM4 17h4v4H4zM16 3h4v4h-4z"
+    } else if name == "archive" {
+        "M4 8h16v12H4zM3 4h18v4H3zM10 12h4"
+    } else if name == "x" {
+        "m6 6 12 12M18 6 6 18"
+    } else if name == "bell" {
+        "M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"
+    } else if name == "settings" {
+        "M9 3h6l1 3 3 1 2 4-2 3v3l-4 3-3-1-3 1-4-3v-3l-2-3 2-4 3-1zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z"
+    } else if name == "more" {
+        "M4 12h2m5 0h2m5 0h2"
+    } else if name == "flow" {
+        "M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4m-6 4v-4h12v4"
+    } else if name == "check" {
+        "m5 12 4 4L19 6"
+    } else if name == "diff" {
+        "M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-3-3v6m-3 3h6"
+    } else if name == "arrow" {
+        "M12 19V5m-6 6 6-6 6 6"
+    } else if name == "clip" {
+        "m9 14 6-6a2 2 0 0 1 3 3l-8 8a4 4 0 0 1-6-6l9-9"
+    } else if name == "clock" {
+        "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM12 7v5l3 2"
+    } else if name == "copy" {
+        "M8 8h12v12H8zM4 16V4h12"
+    } else if name == "sun" {
+        "M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM12 2v2m0 16v2M2 12h2m16 0h2M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"
+    } else if name == "stop" {
+        "M6 6h12v12H6z"
+    } else if name == "play" {
+        "m8 5 12 7-12 7z"
+    } else if name == "user" {
+        "M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM4 20a8 8 0 0 1 16 0"
+    } else if name == "folder" {
+        "M3 6h7l2 3h9v10H3z"
+    } else {
+        ""
+    }
+}
+
+/// Renders a crisp inline Figma icon at an explicit size.
+pub fn icon_sized(name: str, size: u64) -> str {
+    let safe_name: str = escape_html(name)
+    let path: str = icon_path(name)
+    "<svg class=\"bv-icon shrink-0\" data-icon=\"${safe_name}\" aria-hidden=\"true\" width=\"${size}\" height=\"${size}\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"${path}\"></path></svg>"
+}
+
+/// Renders the standard 17px inline Figma icon.
+pub fn icon(name: str) -> str {
+    icon_sized(name, 17u64)
+}
+
+priv fn rail_tab(active_tab: str, tab: str, icon_name: str, label: str, route: str, project_id: str) -> str {
     let selected: bool = active_tab == tab || active_tab == label
     let class_name: str = if selected { "rail-tab is-active" } else { "rail-tab" }
-    let current: str = if selected { " aria-current=\"page\"" } else { "" }
+    let pressed: str = if selected { "true" } else { "false" }
+    let safe_route: str = escape_html(route)
+    let safe_project_id: str = escape_html(project_id)
+    let href: str = "${route}?project_id=${safe_project_id}"
+    let tab_icon: str = icon_sized(icon_name, 16u64)
     """
-    <a class="${class_name}" href="${route}" hx-get="${route}" hx-target="#rail-content" hx-swap="innerHTML" onclick="bvSelectRailTab(this)"${current}>
-        <span class="rail-tab-icon" aria-hidden="true">${icon}</span>
+    <a class="${class_name}" href="${href}" hx-get="${href}" hx-target="#rail-content" hx-swap="innerHTML" data-route="${safe_route}" data-tab="${tab}" aria-pressed="${pressed}" onclick="bvSelectRailTab(this)">
+        <span class="rail-tab-icon" aria-hidden="true">${tab_icon}</span>
         <span class="rail-label">${label}</span>
     </a>
     """
 }
 
-/// Renders the application document. rail_html and center_html are trusted view fragments.
-pub fn render_shell(title: str, active_tab: str, rail_html: str, center_html: str, unread_alerts: i64) -> str {
+/// Renders the application document. Project context, rail, and center HTML are
+/// trusted view fragments; all dynamic text inside them is escaped by `ui`.
+pub fn render_shell(
+    title: str,
+    active_tab: str,
+    project_id: str,
+    project_context_html: str,
+    rail_html: str,
+    center_html: str,
+    unread_alerts: i64,
+) -> str {
     let safe_title: str = escape_html(title)
-    let projects_tab: str = rail_tab(active_tab, "projects", "▦", "Projects", "/rail/projects")
-    let chats_tab: str = rail_tab(active_tab, "chats", "◌", "Chats", "/rail/chats")
-    let files_tab: str = rail_tab(active_tab, "files", "▤", "Files", "/rail/files")
-    let runs_tab: str = rail_tab(active_tab, "runs", "▶", "Runs", "/rail/runs")
-    let memory_tab: str = rail_tab(active_tab, "memory", "◎", "Mem", "/rail/memory")
-    let alert_class: str = if unread_alerts > 0 { "badge alert-badge has-unread" } else { "badge alert-badge" }
+    let safe_project_id: str = escape_html(project_id)
+    let chats_tab: str = rail_tab(active_tab, "chats", "chat", "Chats", "/rail/chats", project_id)
+    let files_tab: str = rail_tab(active_tab, "files", "file", "Files", "/rail/files", project_id)
+    let runs_tab: str = rail_tab(active_tab, "runs", "runs", "Runs", "/rail/runs", project_id)
+    let memory_tab: str = rail_tab(active_tab, "memory", "search", "Memory", "/rail/memory", project_id)
+    let alert_class: str = if unread_alerts > 0 { "alerts-badge alert-badge has-unread" } else { "alerts-badge alert-badge" }
+    let terminal_icon: str = icon_sized("terminal", 20u64)
+    let panel_icon: str = icon("panel")
+    let sun_icon: str = icon("sun")
+    let bell_icon: str = icon("bell")
+    let runs_icon: str = icon("runs")
+    let settings_icon: str = icon("settings")
+    let close_icon: str = icon("x")
     """
     <!doctype html>
     <html lang="en">
@@ -38,49 +134,54 @@ pub fn render_shell(title: str, active_tab: str, rail_html: str, center_html: st
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="color-scheme" content="dark light">
         <title>${safe_title}</title>
-        <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23b91c1c'/%3E%3Ctext x='16' y='22' text-anchor='middle' fill='white' font-family='sans-serif' font-size='18' font-weight='bold'%3Eb%3C/text%3E%3C/svg%3E">
+        <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23baa4ff'/%3E%3Cpath d='M8 9l4 4-4 4m7 0h5' fill='none' stroke='%23211738' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
         <link rel="stylesheet" href="/assets/app.css">
         <script defer src="/assets/htmx.min.js"></script>
         <script defer src="/assets/sse.js"></script>
     </head>
     <body>
-        <div id="app-shell" class="app-shell">
+        <div id="app-shell" class="app-shell" data-theme="dark" data-project-id="${safe_project_id}">
             <aside class="left-rail" aria-label="Workspace navigation">
                 <div class="rail-header">
                     <a class="brand" href="/" aria-label="blood-vibe home">
-                        <span class="brand-mark" aria-hidden="true">b</span>
+                        <span class="brand-mark" aria-hidden="true">${terminal_icon}</span>
                         <span class="brand-copy">blood-vibe</span>
                     </a>
-                    <button type="button" class="icon-button rail-toggle" title="Toggle left rail" aria-label="Toggle left rail" onclick="document.getElementById('app-shell').classList.toggle('rail-collapsed')">☰</button>
+                    <button type="button" class="icon-button rail-toggle" title="Collapse sidebar" aria-label="Collapse sidebar" onclick="bvToggleRail()">${panel_icon}</button>
                 </div>
+                ${project_context_html}
                 <nav class="rail-tabs" aria-label="Workspace sections">
                     ${chats_tab}
-                    ${projects_tab}
                     ${files_tab}
                     ${runs_tab}
                     ${memory_tab}
                 </nav>
                 <div id="rail-content" class="rail-content">${rail_html}</div>
                 <footer class="rail-footer">
-                    <button type="button" class="button button-ghost" hx-get="/alerts" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
-                        <span class="alerts-text">Alerts</span>
-                        <span id="alerts-badge" class="${alert_class}" aria-label="${unread_alerts} unread alerts">${unread_alerts}</span>
-                    </button>
-                    <button type="button" class="button button-secondary" hx-get="/settings" hx-target="#modal-root">
-                        <span aria-hidden="true">⚙</span><span class="button-label">Settings</span>
-                    </button>
+                    <div class="workspace-status-row">
+                        <span class="eyebrow workspace-status"><span class="workspace-status-dot"></span>WORKSPACE</span>
+                        <button id="theme-toggle" type="button" class="icon-button theme-toggle" title="Theme Toggle" aria-label="Use light theme" onclick="bvToggleTheme()">${sun_icon}</button>
+                    </div>
+                    <div class="rail-footer-actions">
+                        <button type="button" class="rail-footer-button" aria-label="Workspace inbox" hx-get="/alerts" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
+                            ${bell_icon}<span class="alerts-text">Inbox</span><span id="alerts-badge" class="${alert_class}" aria-label="${unread_alerts} unread alerts">${unread_alerts}</span>
+                        </button>
+                        <button type="button" class="rail-footer-button" aria-label="Workspace activity" hx-get="/workflows" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
+                            ${runs_icon}<span class="alerts-text">Activity</span>
+                        </button>
+                        <button type="button" class="icon-button" title="Workspace settings" aria-label="Workspace settings" hx-get="/settings" hx-target="#modal-root">${settings_icon}</button>
+                    </div>
                 </footer>
             </aside>
 
-            <main id="center-stage" class="center-stage">
-                ${center_html}
-            </main>
+            <button type="button" class="mobile-rail-scrim" aria-label="Dismiss sidebar" onclick="document.getElementById('app-shell').classList.remove('mobile-rail-open')"></button>
+            <main id="center-stage" class="center-stage">${center_html}</main>
 
             <button type="button" class="drawer-scrim" aria-label="Close contextual drawer" onclick="document.getElementById('app-shell').classList.remove('drawer-open')"></button>
             <aside id="right-drawer" class="right-drawer" aria-label="Contextual details">
                 <header class="drawer-header">
                     <h2 class="drawer-title">Details</h2>
-                    <button id="drawer-close" type="button" class="icon-button" aria-label="Close drawer" onclick="document.getElementById('app-shell').classList.remove('drawer-open')">×</button>
+                    <button id="drawer-close" type="button" class="icon-button" aria-label="Close drawer" onclick="document.getElementById('app-shell').classList.remove('drawer-open')">${close_icon}</button>
                 </header>
                 <div id="drawer-content" class="drawer-content">
                     <p class="empty-state">Select a file, diff, workflow run, job log, or alert.</p>
@@ -89,14 +190,92 @@ pub fn render_shell(title: str, active_tab: str, rail_html: str, center_html: st
         </div>
         <div id="modal-root"></div>
         <script>
+        function bvSyncProjectContext(id) {
+            id = id || '';
+            var shell = document.getElementById('app-shell');
+            if (!shell) return;
+            shell.setAttribute('data-project-id', id);
+            var selector = document.getElementById('project-selector');
+            if (selector) { selector.value = id; selector.setAttribute('data-value', id); }
+            var projectPath = id ? '/projects/' + encodeURIComponent(id) : '/projects/general';
+            var links = document.querySelectorAll('.project-context-link');
+            for (var i = 0; i < links.length; i++) {
+                links[i].setAttribute('data-project-id', id);
+                links[i].setAttribute('hx-get', projectPath);
+                if (links[i].tagName === 'A') links[i].setAttribute('href', projectPath);
+            }
+            var overviewLabel = document.getElementById('project-overview-label');
+            if (overviewLabel) overviewLabel.textContent = id ? 'Project overview' : 'General overview';
+            var settings = document.getElementById('project-settings-button');
+            if (settings) {
+                settings.style.display = id ? '' : 'none';
+                if (id) settings.setAttribute('hx-get', '/projects/' + encodeURIComponent(id) + '/settings');
+            }
+            var tabs = document.querySelectorAll('.rail-tab');
+            for (var j = 0; j < tabs.length; j++) {
+                var route = tabs[j].getAttribute('data-route') || '';
+                var href = route + (route.indexOf('?') === -1 ? '?' : '&') + 'project_id=' + encodeURIComponent(id);
+                tabs[j].setAttribute('hx-get', href);
+                tabs[j].setAttribute('href', href);
+            }
+        }
+        function bvReloadRail() {
+            var active = document.querySelector('.rail-tab.is-active');
+            if (active) htmx.ajax('GET', active.getAttribute('hx-get'), '#rail-content');
+        }
+        function bvShowProject(id) {
+            bvSyncProjectContext(id);
+            var path = id ? '/projects/' + encodeURIComponent(id) : '/projects/general';
+            htmx.ajax('GET', path, '#center-stage');
+            bvReloadRail();
+        }
+        function bvSelectProject(select) {
+            var id = select.value;
+            if (id === '+add') {
+                var shell = document.getElementById('app-shell');
+                select.value = shell ? (shell.getAttribute('data-project-id') || '') : '';
+                htmx.ajax('GET', '/modals/add-project', '#modal-root');
+                return;
+            }
+            bvShowProject(id);
+        }
+        function bvProjectButton(button) {
+            bvSyncProjectContext(button.getAttribute('data-project-id') || '');
+            bvReloadRail();
+        }
         function bvSelectRailTab(el) {
             var tabs = document.querySelectorAll('.rail-tab');
             for (var i = 0; i < tabs.length; i++) {
                 tabs[i].classList.remove('is-active');
-                tabs[i].removeAttribute('aria-current');
+                tabs[i].setAttribute('aria-pressed', 'false');
             }
             el.classList.add('is-active');
-            el.setAttribute('aria-current', 'page');
+            el.setAttribute('aria-pressed', 'true');
+            var shell = document.getElementById('app-shell');
+            if (shell) shell.classList.remove('mobile-rail-open');
+        }
+        function bvToggleRail() {
+            var shell = document.getElementById('app-shell');
+            if (!shell) return;
+            if (window.innerWidth < 768) shell.classList.toggle('mobile-rail-open');
+            else shell.classList.toggle('rail-collapsed');
+        }
+        function bvToggleTheme() {
+            var shell = document.getElementById('app-shell');
+            if (!shell) return;
+            var next = shell.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+            shell.setAttribute('data-theme', next);
+            try { localStorage.setItem('blood-vibe-theme', next); } catch (e) {}
+            var button = document.getElementById('theme-toggle');
+            if (button) button.setAttribute('aria-label', next === 'light' ? 'Use dark theme' : 'Use light theme');
+        }
+        function bvInitTheme() {
+            var shell = document.getElementById('app-shell');
+            if (!shell) return;
+            try {
+                var saved = localStorage.getItem('blood-vibe-theme');
+                if (saved === 'light' || saved === 'dark') shell.setAttribute('data-theme', saved);
+            } catch (e) {}
         }
         function bvClosePickers(except) {
             var open = document.querySelectorAll('.model-picker.is-open');
@@ -157,18 +336,24 @@ pub fn render_shell(title: str, active_tab: str, rail_html: str, center_html: st
                 var mr = document.getElementById('modal-root');
                 if (mr && mr.innerHTML) mr.innerHTML = '';
                 var shell = document.getElementById('app-shell');
-                if (shell) shell.classList.remove('drawer-open');
+                if (shell) { shell.classList.remove('drawer-open'); shell.classList.remove('mobile-rail-open'); }
             }
         });
         function bvScrollChatBottom() {
             var stream = document.getElementById('chat-stream');
             if (stream) stream.scrollTop = stream.scrollHeight;
         }
-        document.addEventListener('DOMContentLoaded', bvScrollChatBottom);
+        document.addEventListener('DOMContentLoaded', function() { bvInitTheme(); bvScrollChatBottom(); });
         document.body.addEventListener('htmx:afterSwap', function(e) {
-            if (e.detail && e.detail.target && (e.detail.target.id === 'center-stage' || e.detail.target.id === 'chat-stream')) {
+            if (!e.detail || !e.detail.target) return;
+            var target = e.detail.target;
+            if (target.id === 'center-stage') {
+                var context = target.querySelector('[data-stage-project-id]');
+                if (context) bvSyncProjectContext(context.getAttribute('data-stage-project-id') || '');
                 bvScrollChatBottom();
             }
+            if (target.id === 'chat-stream') bvScrollChatBottom();
+            if (target.id === 'project-context') bvSyncProjectContext(target.getAttribute('data-project-id') || '');
         });
         </script>
     </body>

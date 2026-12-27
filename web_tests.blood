@@ -5,27 +5,76 @@ test "escape_html neutralizes XSS delimiters" {
     assert escape_html("&lt;") == "&amp;lt;"
 }
 
-test "render_shell includes assets, navigation, alerts, and drawer" {
-    let html: str = render_shell("Blood <Vibe>", "projects", "<p>Rail</p>", "<p>Center</p>", 7)
+test "inline icons use the exact Figma svg stroke and path data" {
+    for name in [
+        "terminal", "panel", "chat", "project", "file", "runs", "search", "plus",
+        "chevron", "down", "branch", "archive", "x", "bell", "settings", "more",
+        "flow", "check", "diff", "arrow", "clip", "clock", "copy", "sun", "stop",
+        "play", "user", "folder",
+    ] {
+        let html: str = icon(name)
+        assert html.contains("data-icon=\"${name}\"")
+        assert html.contains("width=\"17\" height=\"17\"")
+        assert html.contains("viewBox=\"0 0 24 24\"")
+        assert html.contains("stroke-width=\"1.65\"")
+        assert html.contains("stroke-linecap=\"round\"")
+        assert html.contains("stroke-linejoin=\"round\"")
+        assert html.contains("<path d=\"")
+    }
+    assert icon("terminal").contains("M3 5h18v14H3zM7 9l3 3-3 3m6 0h4")
+    assert icon_sized("terminal", 20u64).contains("width=\"20\" height=\"20\"")
+}
+
+test "render_shell includes the Figma project context, four tabs, footer, and drawer" {
+    let context: str = "<section id=\"project-context\" class=\"project-context-box\"><select id=\"project-selector\"></select></section>"
+    let html: str = render_shell("Blood <Vibe>", "chats", "p-1", context, "<p>Rail</p>", "<p>Center</p>", 7)
     assert html.contains("/assets/htmx.min.js")
     assert html.contains("/assets/sse.js")
     assert html.contains("/assets/app.css")
-    assert html.contains("hx-get=\"/rail/projects\"")
-    assert html.contains("hx-get=\"/rail/chats\"")
-    assert html.contains("hx-get=\"/rail/files\"")
-    assert html.contains("hx-get=\"/rail/runs\"")
-    assert html.contains("hx-get=\"/rail/memory\"")
-    assert html.contains("Projects")
+    assert html.contains("id=\"project-context\"")
+    assert html.contains("id=\"project-selector\"")
+    assert html.contains("hx-get=\"/rail/chats?project_id=p-1\"")
+    assert html.contains("hx-get=\"/rail/files?project_id=p-1\"")
+    assert html.contains("hx-get=\"/rail/runs?project_id=p-1\"")
+    assert html.contains("hx-get=\"/rail/memory?project_id=p-1\"")
+    assert !html.contains("hx-get=\"/rail/projects")
     assert html.contains("Chats")
     assert html.contains("Files")
     assert html.contains("Runs")
-    assert html.contains("Mem")
+    assert html.contains("Memory")
+    assert !html.contains(">Mem</span>")
+    assert html.contains("data-icon=\"terminal\"")
+    assert html.contains("data-icon=\"panel\"")
+    assert html.contains("data-icon=\"chat\"")
+    assert html.contains("data-icon=\"file\"")
+    assert html.contains("data-icon=\"runs\"")
+    assert html.contains("data-icon=\"search\"")
+    assert html.contains("data-icon=\"bell\"")
+    assert html.contains("data-icon=\"sun\"")
+    assert html.contains("data-icon=\"settings\"")
+    assert html.contains("Inbox")
+    assert html.contains("Activity")
+    assert html.contains("hx-get=\"/workflows\"")
+    assert html.contains("hx-get=\"/settings\"")
     assert html.contains("id=\"alerts-badge\"")
     assert html.contains(">7</span>")
     assert html.contains("id=\"right-drawer\"")
     assert html.contains("Blood &lt;Vibe&gt;")
     assert html.contains("<p>Rail</p>")
     assert html.contains("<p>Center</p>")
+}
+
+test "shell scripts synchronize project context and persist the theme" {
+    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0)
+    assert html.contains("function bvSelectProject(select)")
+    assert html.contains("htmx.ajax('GET', '/modals/add-project', '#modal-root')")
+    assert html.contains("function bvShowProject(id)")
+    assert html.contains("'/projects/general'")
+    assert html.contains("function bvReloadRail()")
+    assert html.contains("function bvToggleTheme()")
+    assert html.contains("shell.setAttribute('data-theme', next)")
+    assert html.contains("localStorage.setItem('blood-vibe-theme', next)")
+    assert html.contains("localStorage.getItem('blood-vibe-theme')")
 }
 
 test "static_asset_response rejects traversal" {
