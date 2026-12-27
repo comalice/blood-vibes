@@ -270,25 +270,60 @@ pub fn detail_stage_bar(kind: str) -> str {
     "<div class=\"detail-stage-bar\"><button type=\"button\" class=\"button button-small button-primary detail-return-button\" onclick=\"bvReturnToChat()\">← Return to Chat</button><span class=\"detail-stage-kind\">${safe_kind}</span></div>"
 }
 
-/// Full-width placeholder stage shown in `#center-stage` when the user clicks
-/// the Files sidebar tab so the main pane stays coherent with the sidebar.
-pub fn render_files_stage(project_id: str) -> str needs { sql.Db } fails { sql.Error } {
+/// Full-width Files workspace shown in `#center-stage` (Option 2: sidebar stays
+/// on Chats; main pane owns the full project file list & viewer, with optional
+/// RHS slide-out drawer preview).
+pub fn render_files_stage(project_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let bar: str = detail_stage_bar("Files")
     let out: str = ""
     out.push("<section class=\"center-pane\">")
-    out.push(detail_stage_bar("Files"))
+    out.push(bar)
     out.push("<div class=\"drawer-section\">")
     if project_id.is_empty() {
         out.push("<h2>Project Files</h2>")
         out.push("<p class=\"empty-state\">Select a project in the sidebar Project Context menu to browse and inspect its files.</p>")
     } else if blood_vibe.store.get_project(project_id)? is .Some(project) {
+        let safe_id: str = blood_vibe.escape_html(project.id)
         let safe_name: str = blood_vibe.escape_html(project.name)
         let safe_root: str = blood_vibe.escape_html(project.root_path)
+        let file_icon: str = blood_vibe.icon_sized("file", 14u64)
         out.push("<h2>${safe_name} — Files</h2>")
         out.push("<p class=\"muted monospace\">${safe_root}</p>")
-        out.push("<p class=\"empty-state\">Select any file from the Files list in the sidebar to inspect its line-numbered contents here.</p>")
+        out.push("<input type=\"search\" class=\"input rail-file-filter\" placeholder=\"Filter files by path…\" aria-label=\"Filter files\" oninput=\"bvFilterList(this)\" autocomplete=\"off\">")
+        let listing: str = try {
+            blood_vibe.tools_fs.list_files(project.root_path, [], true)?
+        } catch {
+            _ => "".clone(),
+        }
+        if listing.is_empty() {
+            out.push("<p class=\"empty-state\">No files found in this project folder.</p>")
+        } else {
+            out.push("<ul class=\"rail-list rail-file-list\">")
+            for line in listing.lines() {
+                if line.is_empty() {
+                    continue
+                }
+                if line.ends_with("/") {
+                    let safe_dir: str = blood_vibe.escape_html(line)
+                    out.push("<li class=\"rail-list-item muted monospace\"><strong>${safe_dir}</strong></li>")
+                    continue
+                }
+                let (path, line_count) = split_once(line, "\t")
+                let safe_path: str = blood_vibe.escape_html(path)
+                let encoded_path: str = url_encode(path)
+                let line_label: str = if line_count == "-" { "binary".clone() } else { "${line_count} lines" }
+                out.push("<li class=\"rail-list-item\">")
+                out.push("<div class=\"card-actions\" style=\"justify-content:space-between;align-items:center\">")
+                out.push("<button type=\"button\" class=\"button button-ghost monospace\" hx-get=\"/drawer/file?project_id=${safe_id}&path=${encoded_path}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">${file_icon}<span>${safe_path}</span></button>")
+                out.push("<span class=\"card-actions\"><span class=\"muted\">${line_label}</span><button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/file?project_id=${safe_id}&path=${encoded_path}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">Preview</button></span>")
+                out.push("</div>")
+                out.push("</li>")
+            }
+            out.push("</ul>")
+        }
     } else {
         out.push("<h2>Project Files</h2>")
-        out.push("<p class=\"empty-state\">Select a file from the sidebar to inspect it here.</p>")
+        out.push("<p class=\"empty-state\">Project not found.</p>")
     }
     out.push("</div>")
     out.push("</section>")
@@ -296,29 +331,68 @@ pub fn render_files_stage(project_id: str) -> str needs { sql.Db } fails { sql.E
 }
 
 /// Full-width Runs & Workflows stage shown in `#center-stage` when the user
-/// clicks the Runs sidebar tab or the Workflows button.
+/// clicks the Runs nav button or the Workflows button.
 pub fn render_runs_stage(project_id: str, session_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let body: str = render_rail_runs_for(project_id, session_id)?
     let bar: str = detail_stage_bar("Runs & Workflows")
     "<section class=\"center-pane\">${bar}<div class=\"drawer-section\">${body}</div></section>"
 }
 
-/// Full-width placeholder stage shown in `#center-stage` when the user clicks
-/// the Memory sidebar tab so the main pane stays coherent with the sidebar.
-pub fn render_memory_stage(project_id: str) -> str needs { sql.Db } fails { sql.Error } {
-    let scope_label: str = if project_id.is_empty() {
-        "All General chats".clone()
+/// Full-width Memory search workspace shown in `#center-stage` (search input,
+/// scope toggle, and ranked match cards all live comfortably in the main pane).
+pub fn render_memory_stage(project_id: str, query: str, all_projects: bool) -> str needs { sql.Db } fails { sql.Error } {
+    let safe_project_id: str = blood_vibe.escape_html(project_id)
+    let safe_query: str = blood_vibe.escape_html(query)
+    let checked: str = if all_projects { " checked" } else { "" }
+    let search_icon: str = blood_vibe.icon_sized("search", 15u64)
+    let scope_label: str = if all_projects {
+        "All Projects".clone()
+    } else if project_id.is_empty() {
+        "General Chats".clone()
     } else if blood_vibe.store.get_project(project_id)? is .Some(project) {
         blood_vibe.escape_html(project.name)
     } else {
-        "Active workspace".clone()
+        "Active Workspace".clone()
     }
     let out: str = ""
     out.push("<section class=\"center-pane\">")
     out.push(detail_stage_bar("Memory"))
     out.push("<div class=\"drawer-section\">")
-    out.push("<h2>Session Memory (${scope_label})</h2>")
-    out.push("<p class=\"empty-state\">Enter a keyword in the Memory search box in the sidebar, then click any match to expand the full conversation thread here.</p>")
+    out.push("<h2>Session Memory — ${scope_label}</h2>")
+    out.push("<form class=\"card\" hx-get=\"/workspace/memory\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\" style=\"padding:16px;display:flex;flex-direction:column;gap:10px\">")
+    out.push("<input type=\"hidden\" name=\"project_id\" value=\"${safe_project_id}\">")
+    out.push("<div style=\"display:flex;gap:8px;align-items:center\">")
+    out.push("<input class=\"input\" type=\"search\" name=\"q\" value=\"${safe_query}\" placeholder=\"Search past conversations by keyword, filename, or error message…\" style=\"flex:1\">")
+    out.push("<button type=\"submit\" class=\"button button-primary\">${search_icon}<span>Search</span></button>")
+    out.push("</div>")
+    out.push("<label class=\"toggle-label\"><input type=\"checkbox\" name=\"all_projects\" value=\"1\"${checked}> Search across all projects</label>")
+    out.push("</form>")
+    if !query.trim().is_empty() {
+        let hits: Vec<blood_vibe.memory.MemoryHit> = try {
+            blood_vibe.memory.memory_search(query, project_id, all_projects, "", 0u64)?
+        } catch {
+            _ => [],
+        }
+        if hits.is_empty() {
+            out.push("<p class=\"empty-state\">No past messages matched \"${safe_query}\".</p>")
+        } else {
+            out.push("<ul class=\"rail-list\">")
+            for hit in hits {
+                let safe_id: str = blood_vibe.escape_html(hit.message_id)
+                let safe_title: str = blood_vibe.escape_html(hit.session_title)
+                let safe_role: str = blood_vibe.escape_html(hit.role)
+                let safe_snippet: str = blood_vibe.escape_html(hit.snippet)
+                out.push("<li class=\"rail-list-item\">")
+                out.push("<div style=\"display:flex;justify-content:space-between;align-items:center;gap:8px\"><strong>${safe_title}</strong><span class=\"badge\">${safe_role}</span></div>")
+                out.push("<div class=\"muted\">${safe_snippet}</div>")
+                out.push("<div class=\"card-actions\"><button type=\"button\" class=\"button button-small button-primary\" hx-get=\"/drawer/memory/${safe_id}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">Expand thread</button><button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/memory/${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">Preview in drawer</button></div>")
+                out.push("</li>")
+            }
+            out.push("</ul>")
+        }
+    } else {
+        out.push("<p class=\"empty-state\">Type a keyword above to search your session history. Click any match to read the full thread.</p>")
+    }
     out.push("</div>")
     out.push("</section>")
     out

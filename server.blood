@@ -67,6 +67,9 @@ priv const TOGGLE_SKILL: u32 = 58u32
 priv const DELETE_SKILL: u32 = 59u32
 priv const CANCEL_JOB: u32 = 60u32
 priv const INSTALL_STARTER_SKILL: u32 = 61u32
+priv const WORKSPACE_FILES: u32 = 62u32
+priv const WORKSPACE_RUNS: u32 = 63u32
+priv const WORKSPACE_MEMORY: u32 = 64u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
@@ -888,40 +891,38 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         }
         RAIL_FILES => {
             let query: Map<str, str> = request_query(req)?
-            let project_id: str = form_value(query, "project_id")
-            let rail: str = blood_vibe.ui.render_rail_files(project_id.clone())?
-            if form_value(query, "sync") == "1" {
-                let stage: str = blood_vibe.ui.render_files_stage(project_id)?
-                ok_html("${rail}<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">${stage}</main>")
-            } else {
-                ok_html(rail)
-            }
+            ok_html(blood_vibe.ui.render_rail_files(form_value(query, "project_id"))?)
         }
         RAIL_RUNS => {
             let query: Map<str, str> = request_query(req)?
-            let project_id: str = form_value(query, "project_id")
-            let rail: str = blood_vibe.ui.render_rail_runs(project_id.clone())?
-            if form_value(query, "sync") == "1" {
-                let stage: str = blood_vibe.ui.render_runs_stage(project_id, "")?
-                ok_html("${rail}<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">${stage}</main>")
-            } else {
-                ok_html(rail)
-            }
+            ok_html(blood_vibe.ui.render_rail_runs(form_value(query, "project_id"))?)
         }
         RAIL_MEMORY => {
             let query: Map<str, str> = request_query(req)?
-            let project_id: str = form_value(query, "project_id")
-            let rail: str = blood_vibe.ui.render_rail_memory(
-                project_id.clone(),
+            ok_html(blood_vibe.ui.render_rail_memory(
+                form_value(query, "project_id"),
                 form_value(query, "q"),
                 form_value(query, "all_projects") != "",
-            )?
-            if form_value(query, "sync") == "1" {
-                let stage: str = blood_vibe.ui.render_memory_stage(project_id)?
-                ok_html("${rail}<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">${stage}</main>")
-            } else {
-                ok_html(rail)
-            }
+            )?)
+        }
+        WORKSPACE_FILES => {
+            let query: Map<str, str> = request_query(req)?
+            ok_html(blood_vibe.ui.render_files_stage(form_value(query, "project_id"))?)
+        }
+        WORKSPACE_RUNS => {
+            let query: Map<str, str> = request_query(req)?
+            ok_html(blood_vibe.ui.render_runs_stage(
+                form_value(query, "project_id"),
+                form_value(query, "session_id"),
+            )?)
+        }
+        WORKSPACE_MEMORY => {
+            let query: Map<str, str> = request_query(req)?
+            ok_html(blood_vibe.ui.render_memory_stage(
+                form_value(query, "project_id"),
+                form_value(query, "q"),
+                form_value(query, "all_projects") != "",
+            )?)
         }
         ADD_PROJECT_MODAL => {
             let default_dir: str = (blood_vibe.store.get_app_setting("default_projects_dir")?) ?? ""
@@ -1386,6 +1387,9 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
         b.add(http.Method.Get, "/rail/files", RAIL_FILES)?
         b.add(http.Method.Get, "/rail/runs", RAIL_RUNS)?
         b.add(http.Method.Get, "/rail/memory", RAIL_MEMORY)?
+        b.add(http.Method.Get, "/workspace/files", WORKSPACE_FILES)?
+        b.add(http.Method.Get, "/workspace/runs", WORKSPACE_RUNS)?
+        b.add(http.Method.Get, "/workspace/memory", WORKSPACE_MEMORY)?
         b.add(http.Method.Get, "/modals/add-project", ADD_PROJECT_MODAL)?
         b.add(http.Method.Post, "/projects", CREATE_PROJECT)?
         b.add(http.Method.Get, "/projects/{id}", PROJECT_STAGE)?
