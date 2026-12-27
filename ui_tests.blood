@@ -376,8 +376,15 @@ test "render_settings_modal masks provider keys and offers an add form" {
         assert html.contains("OpenRouter")
         assert html.contains("sk-1…")
         assert !html.contains("sk-1234567890")
-        assert html.contains("hx-post=\"/providers\"")
-        assert html.contains("name=\"api_key\"")
+        assert html.contains("hx-get=\"/settings/providers/new\"")
+        assert html.contains("+ Add New Provider")
+        assert html.contains("Upstream Presets")
+
+        let form_html: str = render_provider_form("openrouter")
+        assert form_html.contains("hx-post=\"/providers\"")
+        assert form_html.contains("name=\"api_key\"")
+        assert form_html.contains("https://openrouter.ai/api/v1")
+        assert form_html.contains("deepseek/deepseek-v4.1-flash")
     }
 }
 

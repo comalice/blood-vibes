@@ -40,6 +40,7 @@ priv const ATTACH_FILE: u32 = 31u32
 priv const STOP_SESSION: u32 = 32u32
 priv const GENERAL_CHAT: u32 = 33u32
 priv const STOP_GENERAL_CHAT: u32 = 34u32
+priv const NEW_PROVIDER_FORM: u32 = 35u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
@@ -179,13 +180,28 @@ priv fn chat(
         session.id.clone(),
         "You are blood-vibe, a careful coding agent. Use the available tools when they help answer the user.",
     )?
-    let response: blood_vibe.llm.ChatResponse = blood_vibe.llm.chat_complete(
-        provider.base_url.clone(),
-        provider.api_key.clone(),
-        model,
-        messages,
-        blood_vibe.llm.default_tool_specs(),
-    )?
+    let response: blood_vibe.llm.ChatResponse = try {
+        blood_vibe.llm.chat_complete(
+            provider.base_url.clone(),
+            provider.api_key.clone(),
+            model.clone(),
+            messages,
+            blood_vibe.llm.default_tool_specs(),
+        )?
+    } catch {
+        err => {
+            record_message(
+                new_id("message-assistant", now_ns + 1),
+                session.id.clone(),
+                "assistant",
+                "LLM request failed (${provider.name} / ${model}): ${err}",
+                "",
+                "",
+                now_ms + 1,
+            )?
+            return session_response(session.id.clone())?
+        }
+    }
 
     record_message(
         new_id("message-assistant", now_ns + 1),
@@ -571,6 +587,10 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             }
         }
         STOP_GENERAL_CHAT => http.Response.empty(200u16),
+        NEW_PROVIDER_FORM => {
+            let query: Map<str, str> = request_query(req)?
+            ok_html(blood_vibe.ui.render_provider_form(form_value(query, "preset")))
+        }
         _ => http.Response.status(404u16),
     }
 }
@@ -614,6 +634,7 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
         b.add(http.Method.Post, "/sessions/{id}/stop", STOP_SESSION)?
         b.add(http.Method.Post, "/chat", GENERAL_CHAT)?
         b.add(http.Method.Post, "/chat/stop", STOP_GENERAL_CHAT)?
+        b.add(http.Method.Get, "/settings/providers/new", NEW_PROVIDER_FORM)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

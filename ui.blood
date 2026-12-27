@@ -570,9 +570,9 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     out.push("<form class=\"composer\" hx-post=\"/sessions/${safe_id}/chat\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">")
     out.push("<div class=\"composer-inner\">")
     out.push("<div class=\"composer-box\">")
-    out.push("<textarea class=\"composer-input\" name=\"prompt\" aria-label=\"Message\" placeholder=\"Ask, attach @file, or run /workflow &lt;name&gt;\"></textarea>")
+    out.push("<textarea class=\"composer-input\" name=\"prompt\" aria-label=\"Message\" placeholder=\"Ask, attach @file, or run /workflow &lt;name&gt;\" onkeydown=\"if(event.key==='Enter'&amp;&amp;!event.shiftKey&amp;&amp;!event.isComposing){event.preventDefault();if(this.value.trim()){htmx.trigger(this.form,'submit');}}\"></textarea>")
     out.push("<div class=\"composer-toolbar\">")
-    out.push("<span class=\"composer-hint\">@file to attach · /workflow to run</span>")
+    out.push("<span class=\"composer-hint\">Enter to send · Shift+Enter newline · @file · /workflow</span>")
     out.push("<div class=\"composer-actions\">")
     out.push("<button type=\"button\" class=\"button button-ghost\" hx-get=\"/files/attach?project_id=${safe_id}\" hx-target=\"#modal-root\">@ Attach</button>")
     out.push("<button type=\"button\" class=\"button button-danger\" hx-post=\"/sessions/${safe_id}/stop\">Stop</button>")
@@ -800,17 +800,66 @@ pub fn render_settings_modal() -> str needs { sql.Db } fails { sql.Error } {
         out.push("</ul>")
     }
 
-    out.push("<div class=\"rail-section-title\">Add Provider</div>")
+    out.push("<div style=\"margin-top:0.75rem;display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center\">")
+    out.push("<button type=\"button\" class=\"button button-primary\" hx-get=\"/settings/providers/new\" hx-target=\"#provider-form-slot\" hx-swap=\"innerHTML\">+ Add New Provider</button>")
+    out.push("</div>")
+
+    out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Upstream Presets (Pi Catalog)</div>")
+    out.push("<div style=\"display:flex;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.75rem\">")
+    for preset in blood_vibe.providers_catalog.upstream_providers() {
+        let safe_pid: str = blood_vibe.escape_html(preset.id)
+        let safe_pname: str = blood_vibe.escape_html(preset.name)
+        out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/settings/providers/new?preset=${safe_pid}\" hx-target=\"#provider-form-slot\" hx-swap=\"innerHTML\">${safe_pname}</button>")
+    }
+    out.push("</div>")
+    out.push("<div id=\"provider-form-slot\"></div>")
+    out.push("</div>")
+    out.push("</div>")
+    out.push("</div>")
+    out
+}
+
+pub fn render_provider_form(preset_id: str) -> str {
+    let maybe_preset: Option<blood_vibe.providers_catalog.UpstreamProvider> =
+        blood_vibe.providers_catalog.find_upstream_provider(preset_id)
+    let name_val: str = ""
+    let url_val: str = ""
+    let model_val: str = ""
+    let env_hint: str = ""
+    let models: Vec<str> = Vec.new()
+    if maybe_preset is .Some(p) {
+        name_val = p.name.clone()
+        url_val = p.base_url.clone()
+        model_val = p.default_model.clone()
+        env_hint = p.env_var.clone()
+        models = p.models.clone()
+    }
+    let safe_name: str = blood_vibe.escape_html(name_val)
+    let safe_url: str = blood_vibe.escape_html(url_val)
+    let safe_model: str = blood_vibe.escape_html(model_val)
+    let key_placeholder: str = if env_hint.is_empty() {
+        "sk-... (optional for local providers)"
+    } else {
+        "API key (${blood_vibe.escape_html(env_hint)})"
+    }
+    let out: str = ""
+    out.push("<div class=\"rail-section-title\" style=\"margin-top:0.75rem\">Configure Provider</div>")
     out.push("<form hx-post=\"/providers\" hx-target=\"#modal-root\">")
-    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-name\">Name</label><input class=\"input\" id=\"provider-name\" name=\"name\" placeholder=\"OpenRouter\"></div>")
-    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-url\">Base URL</label><input class=\"input\" id=\"provider-url\" name=\"base_url\" placeholder=\"https://openrouter.ai/api/v1\"></div>")
-    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-key\">API Key</label><input class=\"input\" id=\"provider-key\" name=\"api_key\" type=\"password\" placeholder=\"sk-...\"></div>")
-    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-model\">Default Model</label><input class=\"input\" id=\"provider-model\" name=\"default_model\" placeholder=\"openai/gpt-4o-mini\"></div>")
-    out.push("<div class=\"modal-footer\"><button type=\"button\" class=\"button button-ghost\" onclick=\"document.getElementById('modal-root').innerHTML=''\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Add Provider</button></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-name\">Name</label><input class=\"input\" id=\"provider-name\" name=\"name\" value=\"${safe_name}\" placeholder=\"OpenRouter\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-url\">Base URL</label><input class=\"input\" id=\"provider-url\" name=\"base_url\" value=\"${safe_url}\" placeholder=\"https://openrouter.ai/api/v1\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-key\">API Key</label><input class=\"input\" id=\"provider-key\" name=\"api_key\" type=\"password\" placeholder=\"${key_placeholder}\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-model\">Default Model</label><input class=\"input\" id=\"provider-model\" name=\"default_model\" list=\"provider-models-list\" value=\"${safe_model}\" placeholder=\"deepseek/deepseek-v4.1-flash\">")
+    if !models.is_empty() {
+        out.push("<datalist id=\"provider-models-list\">")
+        for m in models {
+            let safe_m: str = blood_vibe.escape_html(m)
+            out.push("<option value=\"${safe_m}\"></option>")
+        }
+        out.push("</datalist>")
+    }
+    out.push("</div>")
+    out.push("<div class=\"modal-footer\"><button type=\"button\" class=\"button button-ghost\" onclick=\"document.getElementById('provider-form-slot').innerHTML=''\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Provider</button></div>")
     out.push("</form>")
-    out.push("</div>")
-    out.push("</div>")
-    out.push("</div>")
     out
 }
 
