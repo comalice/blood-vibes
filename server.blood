@@ -114,6 +114,55 @@ priv fn encode_tool_calls(calls: Vec<blood_vibe.llm.ToolCall>) -> str {
     std.json.encode<Vec<StoredToolCall>>(stored)
 }
 
+priv fn trim_trailing_slash(url: str) -> str {
+    let s: str = url.trim()
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == s.len() { s } else { s[0..end].clone() }
+}
+
+priv fn find_matching_preset(provider: blood_vibe.store.Provider) -> Option<blood_vibe.providers_catalog.UpstreamProvider> {
+    let target_url: str = trim_trailing_slash(provider.base_url)
+    for preset in blood_vibe.providers_catalog.upstream_providers() {
+        if trim_trailing_slash(preset.base_url) == target_url || preset.name == provider.name {
+            return .Some(preset.clone())
+        }
+    }
+    .None
+}
+
+pub fn seed_upstream_models_for_provider(provider: blood_vibe.store.Provider, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let existing: Vec<blood_vibe.store.ModelEntry> = blood_vibe.store.list_models_by_provider(provider.id.clone())?
+    if !existing.is_empty() {
+        return
+    }
+    let maybe_preset: Option<blood_vibe.providers_catalog.UpstreamProvider> = find_matching_preset(provider.clone())
+    let .Some(preset) = maybe_preset else {
+        return
+    }
+    let idx: u64 = 0u64
+    for model_id in preset.models {
+        let entry: blood_vibe.store.ModelEntry = blood_vibe.store.ModelEntry {
+            id: "model-${provider.id}-${idx}",
+            provider_id: provider.id.clone(),
+            model_id: model_id.clone(),
+            label: "",
+            created_at: now_ms,
+        }
+        let _ = blood_vibe.store.create_model(entry)?
+        idx += 1u64
+    }
+}
+
+pub fn ensure_upstream_models_seeded(now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
+    for provider in providers {
+        seed_upstream_models_for_provider(provider.clone(), now_ms)?
+    }
+}
+
 priv fn session_response(session_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
     ok_html(blood_vibe.ui.render_session_stage(session_id)?)
 }
@@ -595,6 +644,7 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         SETTINGS => {
             let query: Map<str, str> = request_query(req)?
             if form_value(query, "tab") == "models" {
+                ensure_upstream_models_seeded(now_ms)?
                 ok_html(blood_vibe.ui.render_settings_models_modal()?)
             } else {
                 ok_html(blood_vibe.ui.render_settings_modal()?)
@@ -610,7 +660,8 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
                 default_model: "",
                 created_at: now_ms,
             }
-            let _ = blood_vibe.store.create_provider(provider)?
+            let _ = blood_vibe.store.create_provider(provider.clone())?
+            seed_upstream_models_for_provider(provider, now_ms)?
             ok_html(blood_vibe.ui.render_settings_modal()?)
         }
         DELETE_PROVIDER => {

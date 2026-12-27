@@ -22,6 +22,7 @@ pub fn main() -> u8 {
         } {
             try {
                 blood_vibe.store.init_schema()?
+                blood_vibe.server.ensure_upstream_models_seeded(std.time.wall_ns() / 1_000_000i64)?
             } catch {
                 err => {
                     std.sys.Stdio.eprintln("blood-vibe database: ${err}")
