@@ -1,0 +1,279 @@
+/// Slice 3B tests: read-only dispatch, edit approval/rejection, auto-approve,
+/// shell approval, and session-message reconstruction.
+namespace blood_vibe.agent;
+
+priv fn agent_test_project(root: str) -> blood_vibe.store.Project {
+    let shell: str = if std.os.target() is .Windows { "cmd.exe" } else { "sh" }
+    blood_vibe.store.Project {
+        id: "project-1",
+        name: "Agent test",
+        root_path: root.clone(),
+        default_shell: shell,
+        default_provider_id: "",
+        default_model: "",
+        created_at: 1i64,
+        last_opened_at: 0i64,
+        archived: 0i64,
+    }
+}
+
+priv fn agent_test_session(project_id: str, edits: i64, shell: i64) -> blood_vibe.store.Session {
+    blood_vibe.store.Session {
+        id: "session-1",
+        project_id: project_id.clone(),
+        title: "Agent test session",
+        provider_id: "",
+        model: "",
+        auto_approve_edits: edits,
+        auto_approve_shell: shell,
+        created_at: 1i64,
+        updated_at: 1i64,
+    }
+}
+
+priv fn agent_test_call(name: str, arguments_json: str) -> blood_vibe.llm.ToolCall {
+    blood_vibe.llm.ToolCall {
+        id: "call-1",
+        name: name.clone(),
+        arguments_json: arguments_json.clone(),
+    }
+}
+
+priv fn agent_test_edit_arguments(path: str, anchor: str, replacement: str) -> str {
+    let request: EditFileArgs = EditFileArgs {
+        path: path.clone(),
+        edits: [
+            EditArg {
+                edit_type: "replace",
+                anchor: anchor.clone(),
+                end_anchor: anchor.clone(),
+                text: replacement.clone(),
+            },
+        ],
+    }
+    std.json.encode<EditFileArgs>(request)
+}
+
+test "read-only tools dispatch against a project and fail without one" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-agent-read-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        std.sys.write_text(tmp.join("hello.txt")?, "alpha\nneedle\nomega\n")?
+        let project: blood_vibe.store.Project = agent_test_project(root)
+        let session: blood_vibe.store.Session = agent_test_session(project.id, 0i64, 0i64)
+
+        let listed: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session.clone(),
+            agent_test_call("list_files", "{\"path\":\".\",\"recursive\":true}"),
+            10i64,
+            "list-1",
+        )
+        assert listed is .Completed(text) && text.contains("hello.txt")
+
+        let read: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session.clone(),
+            agent_test_call("read_file", "{\"path\":\"hello.txt\",\"start_line\":2,\"limit\":1}"),
+            11i64,
+            "read-1",
+        )
+        assert read is .Completed(text) && text == "needle\n"
+
+        let searched: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session.clone(),
+            agent_test_call(
+                "search_files",
+                "{\"paths\":[\".\"],\"regex\":\"needle\",\"file_pattern\":\"*.txt\",\"context_lines\":1}",
+            ),
+            12i64,
+            "search-1",
+        )
+        assert searched is .Completed(text) && text.contains("needle")
+
+        let calls: Vec<blood_vibe.llm.ToolCall> = [
+            agent_test_call("list_files", "{}"),
+            agent_test_call("read_file", "{\"path\":\"hello.txt\"}"),
+            agent_test_call("search_files", "{\"regex\":\"needle\"}"),
+        ]
+        for call in calls {
+            let outcome: ToolOutcome = dispatch_tool(.None, session.clone(), call, 13i64, "no-project")
+            assert outcome is .Failed(message) && message == "no project attached to session"
+        }
+
+        let malformed: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session.clone(),
+            agent_test_call("read_file", "{"),
+            14i64,
+            "bad-json",
+        )
+        assert malformed is .Failed(_)
+        let unknown: ToolOutcome = dispatch_tool(
+            .Some(project),
+            session,
+            agent_test_call("not_a_tool", "{}"),
+            15i64,
+            "unknown",
+        )
+        assert unknown is .Failed(message) && message == "unknown tool: not_a_tool"
+    }
+}
+
+test "edit approval rejection leaves disk untouched and approval applies a fresh plan" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-agent-edit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let path: str = tmp.join("code.txt")?
+        std.sys.write_text(path, "one\ntwo\n")?
+        let project: blood_vibe.store.Project = agent_test_project(root)
+        let session: blood_vibe.store.Session = agent_test_session(project.id, 0i64, 0i64)
+        blood_vibe.store.create_project(project.clone())?
+        blood_vibe.store.create_session(session.clone())?
+        let anchor: str = blood_vibe.tools_fs.format_anchor(2, "two")
+        let arguments: str = agent_test_edit_arguments("code.txt", anchor, "TWO")
+
+        let pending: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session.clone(),
+            agent_test_call("edit_file", arguments.clone()),
+            20i64,
+            "edit-reject",
+        )
+        let .AwaitingApproval(approval) = pending else {
+            std.test.fail_msg("expected edit to await approval")
+            return
+        }
+        assert approval.id == "edit-reject"
+        assert approval.kind == "edit"
+        assert approval.summary == "Edit code.txt"
+        assert approval.diff_or_cmd.contains("-two")
+        assert std.sys.Fs.read_text(path)? == "one\ntwo\n"
+        assert blood_vibe.store.list_alerts()?.len() == 1u64
+
+        let rejected: ToolOutcome = resolve_approval("edit-reject", false, 21i64)
+        assert rejected is .Completed(text) && text == "Rejected: Edit code.txt"
+        assert std.sys.Fs.read_text(path)? == "one\ntwo\n"
+        assert blood_vibe.store.get_pending_approval("edit-reject")? is .Some(a) && a.status == "rejected"
+        assert blood_vibe.store.list_messages_by_session(session.id)?.len() == 1u64
+
+        let pending_again: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session.clone(),
+            agent_test_call("edit_file", arguments),
+            22i64,
+            "edit-approve",
+        )
+        let .AwaitingApproval(_) = pending_again else {
+            std.test.fail_msg("expected second edit to await approval")
+            return
+        }
+        assert std.sys.Fs.read_text(path)? == "one\ntwo\n"
+        let approved: ToolOutcome = resolve_approval("edit-approve", true, 23i64)
+        assert approved is .Completed(text) && text.contains("Applied edit to code.txt") && text.contains("+TWO")
+        assert std.sys.Fs.read_text(path)? == "one\nTWO\n"
+        assert blood_vibe.store.get_pending_approval("edit-approve")? is .Some(a) && a.status == "approved"
+        assert blood_vibe.store.list_messages_by_session(session.id)?.len() == 2u64
+    }
+}
+
+test "auto-approved edit applies immediately and returns its unified diff" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-agent-auto-edit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let path: str = tmp.join("code.txt")?
+        std.sys.write_text(path, "one\ntwo\n")?
+        let project: blood_vibe.store.Project = agent_test_project(root)
+        let session: blood_vibe.store.Session = agent_test_session(project.id, 1i64, 0i64)
+        let anchor: str = blood_vibe.tools_fs.format_anchor(2, "two")
+        let arguments: str = agent_test_edit_arguments("code.txt", anchor, "TWO")
+
+        let outcome: ToolOutcome = dispatch_tool(
+            .Some(project),
+            session,
+            agent_test_call("edit_file", arguments),
+            30i64,
+            "auto-edit",
+        )
+        assert outcome is .Completed(text) && text.contains("Applied edit to code.txt\n--- a/code.txt")
+        assert outcome is .Completed(text) && text.contains("+TWO")
+        assert std.sys.Fs.read_text(path)? == "one\nTWO\n"
+        assert blood_vibe.store.list_pending_approvals()?.len() == 0u64
+    }
+}
+
+test "shell approval runs the command and records the tool result" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-agent-shell-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = tmp.path()
+        let project: blood_vibe.store.Project = agent_test_project(root)
+        let session: blood_vibe.store.Session = agent_test_session(project.id, 0i64, 0i64)
+        blood_vibe.store.create_project(project.clone())?
+        blood_vibe.store.create_session(session.clone())?
+        let command: str = if std.os.target() is .Windows { "echo hello" } else { "printf hello" }
+        let arguments: str = "{\"command\":\"${command}\"}"
+
+        let pending: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session.clone(),
+            agent_test_call("run_shell", arguments),
+            40i64,
+            "shell-1",
+        )
+        let .AwaitingApproval(approval) = pending else {
+            std.test.fail_msg("expected shell command to await approval")
+            return
+        }
+        assert approval.kind == "shell"
+        assert approval.diff_or_cmd == command
+        let resolved: ToolOutcome = resolve_approval("shell-1", true, 41i64)
+        assert resolved is .Completed(text) && text.contains("exit=0") && text.contains("stdout:\nhello")
+        assert blood_vibe.store.get_pending_approval("shell-1")? is .Some(a) && a.status == "approved"
+        let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session(session.id)?
+        assert messages.len() == 1u64
+        assert messages[0].role == "tool"
+        assert messages[0].content.contains("hello")
+    }
+}
+
+test "build_session_messages prepends system and preserves stored turns" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        blood_vibe.store.create_message(blood_vibe.store.Message {
+            id: "message-1",
+            session_id: "session-1",
+            role: "user",
+            content: "hello",
+            tool_calls_json: "",
+            tool_call_id: "",
+            created_at: 1i64,
+        })?
+        blood_vibe.store.create_message(blood_vibe.store.Message {
+            id: "message-2",
+            session_id: "session-1",
+            role: "assistant",
+            content: "",
+            tool_calls_json: "[{\"id\":\"call-1\",\"name\":\"read_file\",\"arguments_json\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}]",
+            tool_call_id: "",
+            created_at: 2i64,
+        })?
+
+        let messages: Vec<blood_vibe.llm.ChatMsg> = build_session_messages("session-1", "Be helpful")?
+        assert messages.len() == 3u64
+        assert messages[0].role == "system"
+        assert messages[0].content == "Be helpful"
+        assert messages[1].role == "user"
+        assert messages[1].content == "hello"
+        assert messages[2].tool_calls.len() == 1u64
+        assert messages[2].tool_calls[0].name == "read_file"
+    }
+}

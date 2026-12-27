@@ -1,0 +1,448 @@
+/// Slice 3B: coding-tool dispatch and the persistent approval gate.
+///
+/// Filesystem edits are always planned before they are applied.  When approval
+/// is required, the original arguments are stored so resolution can plan the
+/// edit again against the current file and reject stale anchors.
+namespace blood_vibe.agent;
+
+@derive(Eq, Show)
+pub enum ToolOutcome {
+    Completed(str)
+    AwaitingApproval(blood_vibe.store.PendingApproval)
+    Failed(str)
+}
+
+@derive(Show)
+priv enum AgentError {
+    Message(str)
+}
+
+// Arguments are decoded into small typed records rather than inspected with
+// string operations.  Defaults match the advertised tool schemas; required
+// fields deliberately have no default so malformed calls become Failed.
+@derive(std.Json)
+priv struct ListFilesArgs {
+    path: str = ""
+    paths: Vec<str> = []
+    recursive: bool = false
+}
+
+@derive(std.Json)
+priv struct ReadFileArgs {
+    path: str
+    start_line: u64 = 0
+    end_line: u64 = 0
+    limit: u64 = 0
+    include_anchors: bool = false
+}
+
+@derive(std.Json)
+priv struct SearchFilesArgs {
+    paths: Vec<str> = []
+    regex: str
+    file_pattern: str = ""
+    context_lines: u64 = 0
+    include_anchors: bool = false
+}
+
+@derive(std.Json)
+priv struct EditArg {
+    edit_type: str
+    anchor: str
+    end_anchor: str = ""
+    text: str = ""
+}
+
+@derive(std.Json)
+priv struct EditFileArgs {
+    path: str
+    edits: Vec<EditArg>
+}
+
+@derive(std.Json)
+priv struct RunShellArgs {
+    command: str
+    shell: str = ""
+}
+
+@derive(std.Json)
+priv struct StoredToolCall {
+    id: str = ""
+    name: str = ""
+    arguments_json: str = ""
+    arguments: str = ""
+}
+
+priv fn parse_args<T: std.Json>(text: str, tool_name: str) -> T fails { AgentError } {
+    try {
+        std.json.decode<T>(text)?
+    } catch {
+        err => fail .Message("invalid ${tool_name} arguments: ${err}"),
+    }
+}
+
+priv fn require_project(project: Option<blood_vibe.store.Project>) -> blood_vibe.store.Project fails { AgentError } {
+    if project is .Some(p) {
+        return p.clone()
+    }
+    fail .Message("no project attached to session")
+}
+
+priv fn make_line_edits(args: EditFileArgs) -> Vec<blood_vibe.tools_fs.LineEdit> fails { AgentError } {
+    let edits: Vec<blood_vibe.tools_fs.LineEdit> = []
+    for edit in args.edits {
+        let kind: blood_vibe.tools_fs.EditKind = if edit.edit_type == "replace" {
+            blood_vibe.tools_fs.EditKind.Replace
+        } else if edit.edit_type == "insert_after" {
+            blood_vibe.tools_fs.EditKind.InsertAfter
+        } else if edit.edit_type == "insert_before" {
+            blood_vibe.tools_fs.EditKind.InsertBefore
+        } else {
+            fail .Message("unknown edit_type: ${edit.edit_type}")
+        }
+        edits.push(blood_vibe.tools_fs.LineEdit {
+            kind,
+            anchor: edit.anchor.clone(),
+            end_anchor: edit.end_anchor.clone(),
+            text: edit.text.clone(),
+        })
+    }
+    edits
+}
+
+priv fn plan_edit(project_root: str, args: EditFileArgs) -> blood_vibe.tools_fs.EditPlan
+    needs { std.sys.Fs }
+    fails { AgentError }
+{
+    let edits: Vec<blood_vibe.tools_fs.LineEdit> = make_line_edits(args)?
+    try {
+        blood_vibe.tools_fs.plan_edit_file(project_root, args.path, edits)?
+    } catch {
+        err => fail .Message("edit_file failed: ${err}"),
+    }
+}
+
+priv fn apply_edit(plan: blood_vibe.tools_fs.EditPlan) needs { std.sys.Fs } fails { AgentError } {
+    try {
+        blood_vibe.tools_fs.apply_edit_plan(plan)?
+    } catch {
+        err => fail .Message("edit_file failed: ${err}"),
+    }
+}
+
+priv fn edit_success(path: str, diff: str) -> str {
+    "Applied edit to ${path}\n${diff}"
+}
+
+priv fn execute_shell(project: blood_vibe.store.Project, args: RunShellArgs) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { AgentError }
+{
+    let shell: str = if args.shell.is_empty() {
+        project.default_shell.clone()
+    } else {
+        args.shell.clone()
+    }
+    let result: blood_vibe.tools_exec.ShellResult = try {
+        blood_vibe.tools_exec.run_shell(project.root_path, shell, args.command)?
+    } catch {
+        err => fail .Message("run_shell failed: ${err}"),
+    }
+    "exit=${result.exit_code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}"
+}
+
+priv fn save_approval(approval: blood_vibe.store.PendingApproval, title: str) needs { sql.Db } fails { AgentError } {
+    let _ = try {
+        blood_vibe.store.create_pending_approval(approval)?
+    } catch {
+        err => fail .Message("could not store approval: ${err}"),
+    }
+    let alert: blood_vibe.store.Alert = blood_vibe.store.Alert {
+        id: "${approval.id}:alert",
+        project_id: approval.project_id.clone(),
+        session_id: approval.session_id.clone(),
+        kind: "approval",
+        title: title.clone(),
+        body: approval.diff_or_cmd.clone(),
+        is_read: 0i64,
+        created_at: approval.created_at,
+    }
+    let _ = try {
+        blood_vibe.store.create_alert(alert)?
+    } catch {
+        err => fail .Message("could not store approval alert: ${err}"),
+    }
+}
+
+priv fn mark_status(approval_id: str, status: str) needs { sql.Db } fails { AgentError } {
+    let _ = try {
+        blood_vibe.store.set_pending_approval_status(approval_id, status)?
+    } catch {
+        err => fail .Message("could not update approval status: ${err}"),
+    }
+}
+
+priv fn record_tool_message(approval: blood_vibe.store.PendingApproval, content: str, now_ms: i64)
+    needs { sql.Db }
+    fails { AgentError }
+{
+    let message: blood_vibe.store.Message = blood_vibe.store.Message {
+        id: "${approval.id}:tool",
+        session_id: approval.session_id.clone(),
+        role: "tool",
+        content: content.clone(),
+        tool_calls_json: "",
+        tool_call_id: approval.id.clone(),
+        created_at: now_ms,
+    }
+    let _ = try {
+        blood_vibe.store.create_message(message)?
+    } catch {
+        err => fail .Message("could not store tool message: ${err}"),
+    }
+}
+
+priv fn dispatch_tool_inner(
+    project: Option<blood_vibe.store.Project>,
+    session: blood_vibe.store.Session,
+    call: blood_vibe.llm.ToolCall,
+    now_ms: i64,
+    next_id: str,
+) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, sql.Db } fails { AgentError } {
+    if call.name == "list_files" {
+        let project: blood_vibe.store.Project = require_project(project)?
+        let args: ListFilesArgs = parse_args(call.arguments_json, "list_files")?
+        let paths: Vec<str> = if !args.paths.is_empty() {
+            args.paths.clone()
+        } else if !args.path.is_empty() {
+            [args.path.clone()]
+        } else {
+            []
+        }
+        let output: str = try {
+            blood_vibe.tools_fs.list_files(project.root_path, paths, args.recursive)?
+        } catch {
+            err => fail .Message("list_files failed: ${err}"),
+        }
+        return .Completed(output)
+    }
+
+    if call.name == "read_file" {
+        let project: blood_vibe.store.Project = require_project(project)?
+        let args: ReadFileArgs = parse_args(call.arguments_json, "read_file")?
+        let end_line: u64 = args.end_line
+        if end_line == 0 && args.limit > 0 {
+            let first: u64 = if args.start_line == 0 { 1 } else { args.start_line }
+            if args.limit - 1 > std.u64.MAX - first {
+                fail .Message("invalid read_file arguments: line range overflows")
+            }
+            end_line = first + args.limit - 1
+        }
+        let output: str = try {
+            blood_vibe.tools_fs.read_file(
+                project.root_path,
+                args.path,
+                args.start_line,
+                end_line,
+                args.include_anchors,
+            )?
+        } catch {
+            err => fail .Message("read_file failed: ${err}"),
+        }
+        return .Completed(output)
+    }
+
+    if call.name == "search_files" {
+        let project: blood_vibe.store.Project = require_project(project)?
+        let args: SearchFilesArgs = parse_args(call.arguments_json, "search_files")?
+        let output: str = try {
+            blood_vibe.tools_exec.search_files(
+                project.root_path,
+                args.paths,
+                args.regex,
+                args.file_pattern,
+                args.context_lines,
+                args.include_anchors,
+            )?
+        } catch {
+            err => fail .Message("search_files failed: ${err}"),
+        }
+        return .Completed(output)
+    }
+
+    if call.name == "edit_file" {
+        let project: blood_vibe.store.Project = require_project(project)?
+        let args: EditFileArgs = parse_args(call.arguments_json, "edit_file")?
+        let plan: blood_vibe.tools_fs.EditPlan = plan_edit(project.root_path, args)?
+        if session.auto_approve_edits != 0 {
+            apply_edit(plan)?
+            return .Completed(edit_success(args.path, plan.unified_diff))
+        }
+        let approval: blood_vibe.store.PendingApproval = blood_vibe.store.PendingApproval {
+            id: next_id.clone(),
+            session_id: session.id.clone(),
+            project_id: project.id.clone(),
+            kind: "edit",
+            summary: "Edit ${args.path}",
+            diff_or_cmd: plan.unified_diff.clone(),
+            payload_json: call.arguments_json.clone(),
+            status: "pending",
+            created_at: now_ms,
+        }
+        save_approval(approval, "Approval needed: Edit ${args.path}")?
+        return .AwaitingApproval(approval)
+    }
+
+    if call.name == "run_shell" {
+        let project: blood_vibe.store.Project = require_project(project)?
+        let args: RunShellArgs = parse_args(call.arguments_json, "run_shell")?
+        if session.auto_approve_shell != 0 {
+            return .Completed(execute_shell(project, args)?)
+        }
+        let approval: blood_vibe.store.PendingApproval = blood_vibe.store.PendingApproval {
+            id: next_id.clone(),
+            session_id: session.id.clone(),
+            project_id: project.id.clone(),
+            kind: "shell",
+            summary: "Run shell command",
+            diff_or_cmd: args.command.clone(),
+            payload_json: call.arguments_json.clone(),
+            status: "pending",
+            created_at: now_ms,
+        }
+        save_approval(approval, "Approval needed: Run shell command")?
+        return .AwaitingApproval(approval)
+    }
+
+    .Failed("unknown tool: ${call.name}")
+}
+
+/// Dispatch one model-requested tool call.  All expected tool, JSON and store
+/// failures are represented as ToolOutcome.Failed rather than escaping.
+pub fn dispatch_tool(
+    project: Option<blood_vibe.store.Project>,
+    session: blood_vibe.store.Session,
+    call: blood_vibe.llm.ToolCall,
+    now_ms: i64,
+    next_id: str,
+) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, sql.Db } {
+    try {
+        dispatch_tool_inner(project, session, call, now_ms, next_id)?
+    } catch {
+        AgentError.Message(message) => .Failed(message),
+    }
+}
+
+priv fn resolve_approval_inner(approval_id: str, approve: bool, now_ms: i64) -> ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, sql.Db }
+    fails { AgentError }
+{
+    let maybe_approval: Option<blood_vibe.store.PendingApproval> = try {
+        blood_vibe.store.get_pending_approval(approval_id)?
+    } catch {
+        err => fail .Message("could not load approval: ${err}"),
+    }
+    let .Some(approval) = maybe_approval else {
+        return .Failed("approval not found: ${approval_id}")
+    }
+    if approval.status != "pending" {
+        return .Failed("approval is not pending: ${approval_id}")
+    }
+
+    if !approve {
+        mark_status(approval.id, "rejected")?
+        let text: str = "Rejected: ${approval.summary}"
+        record_tool_message(approval, text, now_ms)?
+        return .Completed(text)
+    }
+
+    let maybe_project: Option<blood_vibe.store.Project> = try {
+        blood_vibe.store.get_project(approval.project_id)?
+    } catch {
+        err => fail .Message("could not load approval project: ${err}"),
+    }
+    let .Some(project) = maybe_project else {
+        return .Failed("project not found for approval: ${approval.project_id}")
+    }
+
+    if approval.kind == "edit" {
+        let args: EditFileArgs = parse_args(approval.payload_json, "edit_file")?
+        let plan: blood_vibe.tools_fs.EditPlan = plan_edit(project.root_path, args)?
+        apply_edit(plan)?
+        mark_status(approval.id, "approved")?
+        let text: str = edit_success(args.path, plan.unified_diff)
+        record_tool_message(approval, text, now_ms)?
+        return .Completed(text)
+    }
+
+    if approval.kind == "shell" {
+        let args: RunShellArgs = parse_args(approval.payload_json, "run_shell")?
+        let text: str = execute_shell(project, args)?
+        mark_status(approval.id, "approved")?
+        record_tool_message(approval, text, now_ms)?
+        return .Completed(text)
+    }
+
+    .Failed("unknown approval kind: ${approval.kind}")
+}
+
+/// Resolve a pending approval, revalidating edits before applying them.
+pub fn resolve_approval(approval_id: str, approve: bool, now_ms: i64) -> ToolOutcome
+    needs { std.sys.Fs, std.sys.Process, sql.Db }
+{
+    try {
+        resolve_approval_inner(approval_id, approve, now_ms)?
+    } catch {
+        AgentError.Message(message) => .Failed(message),
+    }
+}
+
+priv fn decode_stored_tool_calls(json: str) -> Vec<blood_vibe.llm.ToolCall> {
+    if json.trim().is_empty() {
+        return []
+    }
+    let decoded: Vec<StoredToolCall> = try {
+        std.json.decode<Vec<StoredToolCall>>(json)?
+    } catch {
+        std.json.Bad { .. } => return [],
+    }
+    let calls: Vec<blood_vibe.llm.ToolCall> = []
+    for call in decoded {
+        let arguments: str = if call.arguments_json.is_empty() {
+            call.arguments.clone()
+        } else {
+            call.arguments_json.clone()
+        }
+        calls.push(blood_vibe.llm.ToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments_json: arguments,
+        })
+    }
+    calls
+}
+
+/// Rebuild the provider conversation, with the system prompt always first.
+pub fn build_session_messages(session_id: str, system_prompt: str) -> Vec<blood_vibe.llm.ChatMsg>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let messages: Vec<blood_vibe.llm.ChatMsg> = [
+        blood_vibe.llm.ChatMsg {
+            role: "system",
+            content: system_prompt.clone(),
+            tool_call_id: "",
+            tool_calls: [],
+        },
+    ]
+    let stored: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session(session_id)?
+    for message in stored {
+        messages.push(blood_vibe.llm.ChatMsg {
+            role: message.role.clone(),
+            content: message.content.clone(),
+            tool_call_id: message.tool_call_id.clone(),
+            tool_calls: decode_stored_tool_calls(message.tool_calls_json),
+        })
+    }
+    messages
+}
