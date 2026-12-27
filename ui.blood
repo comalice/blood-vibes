@@ -270,6 +270,52 @@ pub fn detail_stage_bar(kind: str) -> str {
     "<div class=\"detail-stage-bar\"><button type=\"button\" class=\"button button-small button-primary detail-return-button\" onclick=\"bvReturnToChat()\">← Return to Chat</button><span class=\"detail-stage-kind\">${safe_kind}</span></div>"
 }
 
+/// Full-width placeholder stage shown in `#center-stage` when the user clicks
+/// the Files sidebar tab so the main pane stays coherent with the sidebar.
+pub fn render_files_stage(project_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let out: str = ""
+    out.push("<section class=\"center-pane\">")
+    out.push(detail_stage_bar("Files"))
+    out.push("<div class=\"drawer-section\">")
+    if project_id.is_empty() {
+        out.push("<h2>Project Files</h2>")
+        out.push("<p class=\"empty-state\">Select a project in the sidebar Project Context menu to browse and inspect its files.</p>")
+    } else if blood_vibe.store.get_project(project_id)? is .Some(project) {
+        let safe_name: str = blood_vibe.escape_html(project.name)
+        let safe_root: str = blood_vibe.escape_html(project.root_path)
+        out.push("<h2>${safe_name} — Files</h2>")
+        out.push("<p class=\"muted monospace\">${safe_root}</p>")
+        out.push("<p class=\"empty-state\">Select any file from the Files list in the sidebar to inspect its line-numbered contents here.</p>")
+    } else {
+        out.push("<h2>Project Files</h2>")
+        out.push("<p class=\"empty-state\">Select a file from the sidebar to inspect it here.</p>")
+    }
+    out.push("</div>")
+    out.push("</section>")
+    out
+}
+
+/// Full-width placeholder stage shown in `#center-stage` when the user clicks
+/// the Memory sidebar tab so the main pane stays coherent with the sidebar.
+pub fn render_memory_stage(project_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let scope_label: str = if project_id.is_empty() {
+        "All General chats".clone()
+    } else if blood_vibe.store.get_project(project_id)? is .Some(project) {
+        blood_vibe.escape_html(project.name)
+    } else {
+        "Active workspace".clone()
+    }
+    let out: str = ""
+    out.push("<section class=\"center-pane\">")
+    out.push(detail_stage_bar("Memory"))
+    out.push("<div class=\"drawer-section\">")
+    out.push("<h2>Session Memory (${scope_label})</h2>")
+    out.push("<p class=\"empty-state\">Enter a keyword in the Memory search box in the sidebar, then click any match to expand the full conversation thread here.</p>")
+    out.push("</div>")
+    out.push("</section>")
+    out
+}
+
 /// Renders an accessible inline help button and its contextual explanation.
 pub fn help_tip(explanation: str) -> str {
     let safe: str = blood_vibe.escape_html(explanation)
@@ -1209,7 +1255,7 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     out.push("<button type=\"button\" class=\"button button-ghost model-button\" title=\"Session settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\"><span class=\"model-status-dot\"></span><span>Model: ${safe_model}</span></button>")
     out.push("<button type=\"button\" class=\"icon-button\" title=\"Move chat to project\" aria-label=\"Move chat to project\" hx-get=\"/sessions/${safe_id}/move-project\" hx-target=\"#modal-root\">${folder_icon}<span>Move</span></button>")
     out.push("<button type=\"button\" class=\"icon-button\" title=\"Chat settings\" aria-label=\"Chat settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\">${settings_icon}<span>Chat Settings</span></button>")
-    out.push("<button type=\"button\" class=\"button button-secondary chat-workflow-button\" aria-label=\"Workflows\" hx-get=\"/workflows?project_id=${safe_project_id}&session_id=${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">${flow_icon}<span>Workflows</span></button>${help_tip("Multi-stage automated routines (Diagnose -> Approve -> Implement -> Review). Step advances the workflow by one stage.")}")
+    out.push("<button type=\"button\" class=\"button button-secondary chat-workflow-button\" aria-label=\"Workflows\" hx-get=\"/workflows?project_id=${safe_project_id}&session_id=${safe_id}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\" onclick=\"bvActivateRailTab('runs')\">${flow_icon}<span>Workflows</span></button>${help_tip("Multi-stage automated routines (Diagnose -> Approve -> Implement -> Review). Step advances the workflow by one stage.")}")
     out.push("</div>")
     out.push("</header>")
 
@@ -1294,7 +1340,7 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
         let safe_wf_name: str = blood_vibe.escape_html(run.workflow_name)
         let safe_state: str = blood_vibe.escape_html(run.current_state)
         let stepper_flow_icon: str = blood_vibe.icon_sized("flow", 15u64)
-        out.push("<button type=\"button\" class=\"wf-stepper\" title=\"${safe_wf_name}\" hx-get=\"/drawer/workflow/${safe_run_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">")
+        out.push("<button type=\"button\" class=\"wf-stepper\" title=\"${safe_wf_name}\" hx-get=\"/drawer/workflow/${safe_run_id}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\" onclick=\"bvActivateRailTab('runs')\">")
         out.push("<span class=\"wf-stepper-icon\">${stepper_flow_icon}</span><span class=\"wf-stepper-title\">Chat workflow</span>")
         let def: Option<blood_vibe.runs.WorkflowDef> = try {
             .Some(blood_vibe.runs.parse_workflow_def(run.definition_json)?)

@@ -888,19 +888,40 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
         }
         RAIL_FILES => {
             let query: Map<str, str> = request_query(req)?
-            ok_html(blood_vibe.ui.render_rail_files(form_value(query, "project_id"))?)
+            let project_id: str = form_value(query, "project_id")
+            let rail: str = blood_vibe.ui.render_rail_files(project_id.clone())?
+            if form_value(query, "sync") == "1" {
+                let stage: str = blood_vibe.ui.render_files_stage(project_id)?
+                ok_html("${rail}<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">${stage}</main>")
+            } else {
+                ok_html(rail)
+            }
         }
         RAIL_RUNS => {
             let query: Map<str, str> = request_query(req)?
-            ok_html(blood_vibe.ui.render_rail_runs(form_value(query, "project_id"))?)
+            let project_id: str = form_value(query, "project_id")
+            let rail: str = blood_vibe.ui.render_rail_runs(project_id.clone())?
+            if form_value(query, "sync") == "1" {
+                let stage: str = blood_vibe.ui.render_workflows_view(project_id, "")?
+                ok_html("${rail}<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">${stage}</main>")
+            } else {
+                ok_html(rail)
+            }
         }
         RAIL_MEMORY => {
             let query: Map<str, str> = request_query(req)?
-            ok_html(blood_vibe.ui.render_rail_memory(
-                form_value(query, "project_id"),
+            let project_id: str = form_value(query, "project_id")
+            let rail: str = blood_vibe.ui.render_rail_memory(
+                project_id.clone(),
                 form_value(query, "q"),
                 form_value(query, "all_projects") != "",
-            )?)
+            )?
+            if form_value(query, "sync") == "1" {
+                let stage: str = blood_vibe.ui.render_memory_stage(project_id)?
+                ok_html("${rail}<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">${stage}</main>")
+            } else {
+                ok_html(rail)
+            }
         }
         ADD_PROJECT_MODAL => {
             let default_dir: str = (blood_vibe.store.get_app_setting("default_projects_dir")?) ?? ""

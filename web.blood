@@ -91,7 +91,11 @@ priv fn rail_tab(active_tab: str, tab: str, icon_name: str, label: str, route: s
     let pressed: str = if selected { "true" } else { "false" }
     let safe_route: str = escape_html(route)
     let safe_project_id: str = escape_html(project_id)
-    let href: str = "${route}?project_id=${safe_project_id}"
+    let href: str = if tab == "chats" {
+        "${route}?project_id=${safe_project_id}"
+    } else {
+        "${route}?project_id=${safe_project_id}&sync=1"
+    }
     let tab_icon: str = icon_sized(icon_name, 16u64)
     """
     <a class="${class_name}" href="${href}" hx-get="${href}" hx-target="#rail-content" hx-swap="innerHTML" data-route="${safe_route}" data-tab="${tab}" aria-pressed="${pressed}" onclick="bvSelectRailTab(this)">
@@ -165,7 +169,7 @@ pub fn render_shell(
                         <button type="button" class="rail-footer-button" aria-label="Workspace alerts" hx-get="/alerts" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
                             ${bell_icon}<span class="alerts-text">Alerts</span><span id="alerts-badge" class="${alert_class}" aria-label="${unread_alerts} unread alerts">${unread_alerts}</span>
                         </button>
-                        <button type="button" class="rail-footer-button" aria-label="All workspace runs" hx-get="/workflows" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
+                        <button type="button" class="rail-footer-button" aria-label="All workspace runs" hx-get="/workflows" hx-target="#center-stage" hx-swap="innerHTML" onclick="bvActivateRailTab('runs')">
                             ${runs_icon}<span class="alerts-text">All Runs</span>
                         </button>
                         <button id="theme-toggle" type="button" class="rail-footer-button theme-toggle" title="Light Mode" aria-label="Light Mode" onclick="bvToggleTheme()">${sun_icon}<span class="button-label" id="theme-toggle-label">Light Mode</span></button>
@@ -240,14 +244,19 @@ pub fn render_shell(
             var tabs = document.querySelectorAll('.rail-tab');
             for (var j = 0; j < tabs.length; j++) {
                 var route = tabs[j].getAttribute('data-route') || '';
-                var href = route + (route.indexOf('?') === -1 ? '?' : '&') + 'project_id=' + encodeURIComponent(id);
+                var tabName = tabs[j].getAttribute('data-tab') || '';
+                var suffix = tabName && tabName !== 'chats' ? '&sync=1' : '';
+                var href = route + (route.indexOf('?') === -1 ? '?' : '&') + 'project_id=' + encodeURIComponent(id) + suffix;
                 tabs[j].setAttribute('hx-get', href);
                 tabs[j].setAttribute('href', href);
             }
         }
         function bvReloadRail() {
             var active = document.querySelector('.rail-tab.is-active');
-            if (active) htmx.ajax('GET', active.getAttribute('hx-get'), '#rail-content');
+            if (active) {
+                var url = (active.getAttribute('hx-get') || '').replace('&sync=1', '');
+                htmx.ajax('GET', url, '#rail-content');
+            }
         }
         function bvShowProject(id) {
             bvSyncProjectContext(id);
@@ -269,6 +278,22 @@ pub fn render_shell(
             bvSyncProjectContext(button.getAttribute('data-project-id') || '');
             bvReloadRail();
         }
+        function bvActivateRailTab(tabName) {
+            var tabs = document.querySelectorAll('.rail-tab');
+            var chosen = null;
+            for (var i = 0; i < tabs.length; i++) {
+                var match = tabs[i].getAttribute('data-tab') === tabName;
+                tabs[i].classList.toggle('is-active', match);
+                tabs[i].setAttribute('aria-pressed', match ? 'true' : 'false');
+                if (match) chosen = tabs[i];
+            }
+            if (chosen) {
+                var shell = document.getElementById('app-shell');
+                var pid = shell ? (shell.getAttribute('data-project-id') || '') : '';
+                var route = chosen.getAttribute('data-route') || '/rail/chats';
+                htmx.ajax('GET', route + '?project_id=' + encodeURIComponent(pid), '#rail-content');
+            }
+        }
         function bvSelectRailTab(el) {
             var tabs = document.querySelectorAll('.rail-tab');
             for (var i = 0; i < tabs.length; i++) {
@@ -282,6 +307,9 @@ pub fn render_shell(
                 shell.classList.remove('rail-collapsed');
                 shell.classList.remove('mobile-rail-open');
                 bvSyncRailToggle();
+            }
+            if (el.getAttribute('data-tab') === 'chats') {
+                bvReturnToChat(true);
             }
         }
         function bvSelectChatRow(btn) {
@@ -353,7 +381,10 @@ pub fn render_shell(
             var sid = marker.getAttribute('data-active-session-id') || '';
             if (sid) window.bvLastSessionId = sid;
         }
-        function bvReturnToChat() {
+        function bvReturnToChat(skipTabReload) {
+            if (!skipTabReload) {
+                bvActivateRailTab('chats');
+            }
             if (window.bvLastSessionId) {
                 htmx.ajax('GET', '/sessions/' + encodeURIComponent(window.bvLastSessionId), '#center-stage');
                 return;
