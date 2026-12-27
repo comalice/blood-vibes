@@ -276,6 +276,9 @@ test "render_rail_chats shows the project pill, title, model, and a center-stage
         assert general.contains("hx-get=\"/sessions/s-2\"")
         assert general.contains("hx-target=\"#center-stage\"")
         assert general.contains("hx-post=\"/sessions/new\"")
+        assert general.contains(">Archive</span>")
+        assert general.contains(">Delete</span>")
+        assert !general.contains("rail-chat-actions\" style=\"display:none\"")
 
         let project_chats: str = render_rail_chats("p-1")?
         assert project_chats.contains("Hello world")
@@ -426,11 +429,22 @@ test "render_session_stage renders toggles, messages, inline approval, and compo
         assert html.contains("htmx.trigger(this.closest('form'), 'htmx:abort')")
         assert html.contains("hx-on::before-request=\"bvOptimisticSend(this)\"")
         assert html.contains("hx-get=\"/workflows?project_id=p-1&session_id=s-1\"")
+        assert html.contains(">Move</span>")
+        assert html.contains(">Chat Settings</span>")
+        assert html.contains(">Workflows</span>")
 
         let settings_html: str = render_session_settings_modal("s-1")?
         assert settings_html.contains("hx-post=\"/sessions/s-1/toggles\"")
         assert settings_html.contains("name=\"auto_approve_edits\"")
         assert settings_html.contains("name=\"auto_approve_shell\"")
+        assert settings_html.contains(">Save Approvals</button>")
+        assert settings_html.contains(">Save Title</button>")
+        assert settings_html.contains(">Save Model</button>")
+        assert settings_html.contains(">Cancel</button>")
+        assert settings_html.contains("danger-zone")
+        assert settings_html.contains(">Danger Zone</div>")
+        assert settings_html.contains(">Close</span>")
+        assert !settings_html.contains("onchange=\"htmx.trigger(this.form,'submit')\"")
         assert settings_html.contains("hx-vals='{\"project_id\":\"p-1\"}'")
         assert settings_html.contains("hx-confirm=\"Delete this chat? This cannot be undone.\"")
         assert settings_html.contains("class=\"modal-card\" role=\"dialog\" aria-modal=\"true\"")
@@ -504,6 +518,8 @@ test "render_session_stage offers registered models and Auto-title in session se
         assert html.contains("data-value=\"prov-1::gpt-4o\"")
         assert html.contains("GPT-4o")
         assert html.contains("Save Model")
+        assert html.contains(">Save Title</button>")
+        assert html.contains(">Cancel</button>")
         assert html.contains("hx-post=\"/sessions/s-1/autotitle\"")
         assert html.contains("Auto-title")
     }
@@ -517,12 +533,16 @@ test "render_session_stage reports a missing session and render_welcome_stage is
 
         let welcome: str = render_welcome_stage()
         assert welcome.contains("Welcome to blood-vibe")
-        assert welcome.contains("coding session scoped to a single project folder")
+        assert welcome.contains("Three quick steps")
         assert !welcome.contains("cwd-jailed")
+        assert welcome.contains("welcome-step-list")
+        assert welcome.contains("Add a Provider")
+        assert welcome.contains("Choose a Chat Model")
+        assert welcome.contains("Start a Chat")
         assert welcome.contains("hx-post=\"/sessions/new\"")
         assert welcome.contains("hx-get=\"/modals/add-project\"")
-        assert welcome.contains("Configure Providers &amp; Models")
-        assert welcome.contains("hx-get=\"/settings\" hx-target=\"#modal-root\"")
+        assert welcome.contains("hx-get=\"/settings?tab=providers\" hx-target=\"#modal-root\"")
+        assert welcome.contains("hx-get=\"/settings?tab=models\" hx-target=\"#modal-root\"")
     }
 }
 
@@ -696,9 +716,12 @@ test "render_settings_models_modal renders roles, registered models, and the mod
         assert html.contains("Summarization")
         assert html.contains("Session Title")
         assert html.contains("hx-post=\"/settings/roles\"")
-        assert html.contains("data-autosubmit=\"true\"")
-        assert html.contains("Saves automatically")
-        assert !html.contains(">Save</button>")
+        assert html.contains("data-autosubmit=\"false\"")
+        assert !html.contains("data-autosubmit=\"true\"")
+        assert !html.contains("Saves automatically")
+        assert html.contains(">Save</button>")
+        assert html.contains(">Cancel</button>")
+        assert html.contains("class=\"unsaved-badge\">Unsaved changes</span>")
         assert html.contains("name=\"model_ref\"")
         assert html.contains("model-picker-search")
         assert html.contains("data-value=\"prov-1::gpt-4o\"")
@@ -725,6 +748,8 @@ test "render_settings_models_modal renders roles, registered models, and the mod
         assert form_html.contains("deepseek/deepseek-v4.1-flash")
         assert form_html.contains("name=\"label\"")
         assert form_html.contains("Save Model")
+        assert form_html.contains(">Cancel</button>")
+        assert form_html.contains("Esc to close")
     }
 }
 
@@ -877,7 +902,10 @@ test "render_project_settings_modal includes stored and disk project skills" {
         let html: str = render_project_settings_modal("p-1")?
         assert html.contains("Project Details")
         assert html.contains("Project Skills")
-        assert html.contains("Lifecycle")
+        assert html.contains("Danger Zone")
+        assert html.contains("class=\"danger-zone\"")
+        assert html.contains(">Close</span>")
+        assert html.contains("Esc to close")
         assert html.contains("id=\"project-settings-form\"")
         assert html.contains("form=\"project-settings-form\"")
         assert html.contains("Stored Skill")

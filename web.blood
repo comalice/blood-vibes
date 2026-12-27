@@ -147,7 +147,7 @@ pub fn render_shell(
                         <span class="brand-mark" aria-hidden="true">${terminal_icon}</span>
                         <span class="brand-copy">blood-vibe</span>
                     </a>
-                    <button type="button" class="icon-button rail-toggle" title="Collapse sidebar" aria-label="Collapse sidebar" onclick="bvToggleRail()">${panel_icon}</button>
+                    <button type="button" class="icon-button rail-toggle" title="Collapse sidebar" aria-label="Collapse sidebar" onclick="bvToggleRail()">${panel_icon}<span class="button-label">Hide</span></button>
                 </div>
                 ${project_context_html}
                 <nav class="rail-tabs" aria-label="Workspace sections">
@@ -160,7 +160,7 @@ pub fn render_shell(
                 <footer class="rail-footer">
                     <div class="workspace-status-row">
                         <span class="eyebrow workspace-status"><span class="workspace-status-dot"></span>WORKSPACE</span>
-                        <button id="theme-toggle" type="button" class="icon-button theme-toggle" title="Theme Toggle" aria-label="Use light theme" onclick="bvToggleTheme()">${sun_icon}</button>
+                        <button id="theme-toggle" type="button" class="icon-button theme-toggle" title="Theme Toggle" aria-label="Use light theme" onclick="bvToggleTheme()">${sun_icon}<span class="button-label" id="theme-toggle-label">Light</span></button>
                     </div>
                     <div class="rail-footer-actions">
                         <button type="button" class="rail-footer-button" aria-label="Workspace inbox" hx-get="/alerts" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
@@ -169,7 +169,7 @@ pub fn render_shell(
                         <button type="button" class="rail-footer-button" aria-label="Workspace activity" hx-get="/workflows" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
                             ${runs_icon}<span class="alerts-text">Activity</span>
                         </button>
-                        <button type="button" class="icon-button" title="Workspace settings" aria-label="Workspace settings" hx-get="/settings" hx-target="#modal-root">${settings_icon}</button>
+                        <button type="button" class="icon-button" title="Workspace settings" aria-label="Workspace settings" hx-get="/settings" hx-target="#modal-root">${settings_icon}<span class="button-label">Settings</span></button>
                     </div>
                 </footer>
             </aside>
@@ -181,7 +181,7 @@ pub fn render_shell(
             <aside id="right-drawer" class="right-drawer" aria-label="Contextual details">
                 <header class="drawer-header">
                     <h2 class="drawer-title">Details</h2>
-                    <button id="drawer-close" type="button" class="icon-button" aria-label="Close drawer" onclick="document.getElementById('app-shell').classList.remove('drawer-open')">${close_icon}</button>
+                    <button id="drawer-close" type="button" class="icon-button" aria-label="Close drawer" onclick="document.getElementById('app-shell').classList.remove('drawer-open')">${close_icon}<span>Close</span></button>
                 </header>
                 <div id="drawer-content" class="drawer-content">
                     <p class="empty-state">Select a file, diff, workflow run, job log, or alert.</p>
@@ -302,8 +302,13 @@ pub fn render_shell(
             document.documentElement.setAttribute('data-theme', next);
             shell.setAttribute('data-theme', next);
             try { localStorage.setItem('blood-vibe-theme', next); } catch (e) {}
+            bvSyncThemeToggle(next);
+        }
+        function bvSyncThemeToggle(theme) {
             var button = document.getElementById('theme-toggle');
-            if (button) button.setAttribute('aria-label', next === 'light' ? 'Use dark theme' : 'Use light theme');
+            if (button) button.setAttribute('aria-label', theme === 'light' ? 'Use dark theme' : 'Use light theme');
+            var label = document.getElementById('theme-toggle-label');
+            if (label) label.textContent = theme === 'light' ? 'Light' : 'Dark';
         }
         function bvInitTheme() {
             var shell = document.getElementById('app-shell');
@@ -315,6 +320,7 @@ pub fn render_shell(
             } catch (e) {}
             document.documentElement.setAttribute('data-theme', next);
             shell.setAttribute('data-theme', next);
+            bvSyncThemeToggle(next);
         }
         function bvClosePickers(except) {
             var open = document.querySelectorAll('.model-picker.is-open');
@@ -392,8 +398,17 @@ pub fn render_shell(
             if (trigger) trigger.setAttribute('aria-expanded', 'false');
             if (picker.getAttribute('data-autosubmit') === 'true' && picker.closest('form')) {
                 htmx.trigger(picker.closest('form'), 'submit');
+            } else if (picker.closest('form')) {
+                picker.closest('form').classList.add('is-dirty');
             }
         }
+        function bvMarkFormDirty(target) {
+            if (!target || !target.closest) return;
+            var form = target.closest('#modal-root form');
+            if (form) form.classList.add('is-dirty');
+        }
+        document.addEventListener('input', function(e) { bvMarkFormDirty(e.target); }, true);
+        document.addEventListener('change', function(e) { bvMarkFormDirty(e.target); }, true);
         document.addEventListener('click', function(e) {
             if (!e.target.closest('.model-picker')) bvClosePickers(null);
             if (e.target.classList && e.target.classList.contains('modal-overlay')) {

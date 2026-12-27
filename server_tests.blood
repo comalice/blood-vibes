@@ -116,6 +116,12 @@ test "GET root renders the full application shell" {
         assert body.contains("input:not([type=hidden]), select, textarea, button")
         assert body.contains("setAttribute('aria-expanded', willOpen ? 'true' : 'false')")
         assert body.contains("function bvToggleSkillScope(select)")
+        assert body.contains("function bvSyncThemeToggle(theme)")
+        assert body.contains("function bvMarkFormDirty(target)")
+        assert body.contains(">Hide</span>")
+        assert body.contains(">Settings</span>")
+        assert body.contains("id=\"theme-toggle-label\"")
+        assert body.contains(">Close</span>")
     }
 }
 
@@ -391,8 +397,9 @@ test "Settings models tab registers models, assigns roles, and switches session 
         assert add_model.status == 200u16
         assert response_text(add_model).contains("deepseek/deepseek-v4.1-flash")
 
-        assert !response_text(add_model).contains(">Save</button>")
-        assert response_text(add_model).contains("Saves automatically")
+        assert !response_text(add_model).contains("Saves automatically")
+        assert response_text(add_model).contains(">Save</button>")
+        assert response_text(add_model).contains(">Cancel</button>")
 
         let set_role: http.Response = http.call(
             .Post,
