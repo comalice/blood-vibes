@@ -687,7 +687,7 @@ test "POST skills creates, toggles, and deletes a scoped skill" {
     }
 }
 
-test "POST sessions chat injects resolved project skills into the system prompt" {
+test "POST sessions chat keeps the cached system prefix stable and sends session affinity" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
@@ -697,7 +697,9 @@ test "POST sessions chat injects resolved project skills into the system prompt"
         App,
     } {
         blood_vibe.store.init_schema()?
-        let _ = blood_vibe.store.create_provider(seed_provider())?
+        let provider: blood_vibe.store.Provider = seed_provider()
+        provider.base_url = "https://openrouter.ai/api/v1"
+        let _ = blood_vibe.store.create_provider(provider)?
         let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
         let _ = blood_vibe.store.create_session(seed_session("session-1", "project-1", "Alpha chat"))?
         let _ = blood_vibe.store.create_skill(seed_skill(
@@ -708,7 +710,7 @@ test "POST sessions chat injects resolved project skills into the system prompt"
             "Run the full test suite",
         ))?
         http.ClientStubCtrl.on_post(
-            "/v1/chat/completions",
+            "/api/v1/chat/completions",
             200,
             "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}",
         )
@@ -722,33 +724,48 @@ test "POST sessions chat injects resolved project skills into the system prompt"
         assert response.status == 200u16
         let recorded: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
         assert recorded.len() == 1u64
+        assert (recorded[0].headers.get("x-session-id") ?? "") == "session-1"
         let request_body: str = client_body_text(recorded[0].clone())
-        assert request_body.contains("You are blood-vibe")
-        assert request_body.contains("<runtime>")
-        assert request_body.contains("app: blood-vibe v0.1.0")
-        assert request_body.contains("project: Alpha (/work/alpha, shell: sh)")
-        assert request_body.contains("session: \\\"Alpha chat\\\" | model: provider-model | auto_approve: edits=off, shell=off")
-        assert request_body.contains("<skills>")
-        assert request_body.contains("Project Guidance")
-        assert request_body.contains("db:project")
-        assert request_body.contains("Run the full test suite")
+        let doc: std.json.Value = std.json.Value.parse(request_body)?
+        let system_message: std.json.Value = doc.get("messages")?.at(0)?
+        let system_prompt: str = (system_message.get("content")?.as_str() ?? "").clone()
+        assert system_prompt.starts_with("You are blood-vibe, a careful coding agent.")
+        let skills_at: u64 = system_prompt.find("<skills>")?
+        let runtime_at: u64 = system_prompt.find("<runtime>")?
+        assert skills_at < runtime_at
+        assert system_prompt.contains("app: blood-vibe v0.1.0")
+        assert system_prompt.contains("project: Alpha (/work/alpha, shell: sh)")
+        assert system_prompt.contains("session: session-1 | model: provider-model")
+        assert system_prompt.contains("Project Guidance")
+        assert system_prompt.contains("db:project")
+        assert system_prompt.contains("Run the full test suite")
+        assert !system_prompt.contains("Alpha chat")
+        assert !system_prompt.contains("auto_approve")
     }
 }
 
-test "build_runtime_header names the active project or General chat" {
+test "build_runtime_header excludes mutable session state from the stable prefix" {
     let project: blood_vibe.store.Project = seed_project("project-1", "Alpha")
     let session: blood_vibe.store.Session = seed_session("session-1", "project-1", "Alpha chat")
-    let header: str = build_runtime_header(.Some(project), session.clone())
+    let header: str = build_runtime_header(.Some(project.clone()), session.clone())
     assert header.starts_with("<runtime>")
     assert header.ends_with("</runtime>")
     assert header.contains("app: blood-vibe v0.1.0")
     assert header.contains("project: Alpha (/work/alpha, shell: sh)")
-    assert header.contains("session: \"Alpha chat\" | model: provider-model | auto_approve: edits=off, shell=off")
+    assert header.contains("session: session-1 | model: provider-model")
+    assert !header.contains("Alpha chat")
+    assert !header.contains("auto_approve")
+
+    let changed: blood_vibe.store.Session = session.clone()
+    changed.title = "Renamed after auto-title"
+    changed.auto_approve_edits = 1i64
+    changed.auto_approve_shell = 1i64
+    assert build_runtime_header(.Some(project), changed) == header
 
     let auto_session: blood_vibe.store.Session = blood_vibe.store.Session {
         id: "session-2",
         project_id: "",
-        title: "General chat",
+        title: "Mutable general title",
         provider_id: "",
         model: "",
         auto_approve_edits: 1i64,
@@ -758,7 +775,9 @@ test "build_runtime_header names the active project or General chat" {
     }
     let general: str = build_runtime_header(.None, auto_session)
     assert general.contains("project: none (General chat)")
-    assert general.contains("auto_approve: edits=on, shell=on")
+    assert general.contains("session: session-2 | model: ")
+    assert !general.contains("Mutable general title")
+    assert !general.contains("auto_approve")
 }
 
 // ---------------------------------------------------------------------------

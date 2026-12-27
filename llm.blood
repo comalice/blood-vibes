@@ -55,6 +55,12 @@ pub struct ToolSpec {
     pub parameters_schema_json: str
 }
 
+/// Connection settings for an OpenAI-compatible Chat Completions provider.
+pub struct ProviderConfig {
+    pub base_url: str
+    pub api_key: str
+}
+
 /// A normalized assistant reply: text content (empty when the model only called
 /// tools), any tool calls, the provider finish reason and token usage.
 pub struct ChatResponse {
@@ -63,6 +69,8 @@ pub struct ChatResponse {
     pub finish_reason: str
     pub prompt_tokens: i64
     pub completion_tokens: i64
+    pub cached_prompt_tokens: i64
+    pub cache_write_tokens: i64
 }
 
 // ---------------------------------------------------------------------------
@@ -84,9 +92,24 @@ priv struct WireToolCall {
 }
 
 @derive(std.Json)
+priv struct WireCacheControl {
+    @std.Json(rename: "type")
+    kind: str = "ephemeral"
+}
+
+@derive(std.Json)
+priv struct WireContentPart {
+    @std.Json(rename: "type")
+    kind: str = "text"
+    text: str
+    cache_control: WireCacheControl
+}
+
+@derive(std.Json)
 priv struct WireMessage {
     role: str
-    content: str = ""
+    @std.Json(raw: true)
+    content: str
     @std.Json(omit_empty: true)
     tool_calls: Vec<WireToolCall> = []
     @std.Json(omit_empty: true)
@@ -113,10 +136,12 @@ priv struct WireChatRequest {
     model: str
     messages: Vec<WireMessage>
     @std.Json(omit_empty: true)
+    prompt_cache_key: str = ""
+    @std.Json(omit_empty: true)
     tools: Vec<WireTool> = []
 }
 
-priv fn to_wire_message(m: ChatMsg) -> WireMessage {
+priv fn to_wire_message(m: ChatMsg, cache_system_prompt: bool) -> WireMessage {
     let calls: Vec<WireToolCall> = []
     for tc in m.tool_calls {
         calls.push(WireToolCall {
@@ -127,23 +152,62 @@ priv fn to_wire_message(m: ChatMsg) -> WireMessage {
             },
         })
     }
+    let content: str = if cache_system_prompt && m.role == "system" {
+        std.json.encode<Vec<WireContentPart>>([WireContentPart {
+            text: m.content.clone(),
+            cache_control: WireCacheControl {},
+        }])
+    } else {
+        std.json.encode<str>(m.content.clone())
+    }
     WireMessage {
         role: m.role.clone(),
-        content: m.content.clone(),
+        content,
         tool_calls: calls,
         tool_call_id: m.tool_call_id.clone(),
     }
 }
 
+priv fn truncated_session_id(session_id: str) -> str {
+    let end: u64 = 0u64
+    let count: u64 = 0u64
+    while end < session_id.len() && count < 64u64 {
+        end += std.text.decode_char(session_id, end).len
+        count += 1u64
+    }
+    session_id[0..end].clone()
+}
+
 /// Builds a valid OpenAI `/chat/completions` request body for `model`.
 ///
-/// `content` and `tool_call_id` are omitted when empty; assistant `tool_calls`
-/// are emitted whenever a turn carries them; the `tools` array is emitted only
-/// when `tools` is non-empty. The result is compact RFC 8259 JSON.
+/// Assistant `tool_calls` are emitted whenever a turn carries them; the `tools`
+/// array is emitted only when `tools` is non-empty. The result is compact RFC
+/// 8259 JSON. This compatibility wrapper does not enable provider cache knobs.
 pub fn build_chat_request_json(model: str, messages: Vec<ChatMsg>, tools: Vec<ToolSpec>) -> str {
+    build_chat_request_json_for_provider("", model, messages, tools, "")
+}
+
+/// Builds a provider-aware request with stable session affinity and, for
+/// Anthropic models on OpenRouter, an ephemeral cache breakpoint on system prompts.
+pub fn build_chat_request_json_for_provider(
+    base_url: str,
+    model: str,
+    messages: Vec<ChatMsg>,
+    tools: Vec<ToolSpec>,
+    session_id: str,
+) -> str {
+    let openrouter: bool = base_url.contains("openrouter.ai")
+    let cache_system_prompt: bool = openrouter && (
+        model.starts_with("anthropic/") || model.starts_with("~anthropic/")
+    )
+    let prompt_cache_key: str = if !session_id.is_empty() && base_url.contains("api.openai.com") {
+        truncated_session_id(session_id)
+    } else {
+        "".clone()
+    }
     let wire_messages: Vec<WireMessage> = []
     for m in messages {
-        wire_messages.push(to_wire_message(m))
+        wire_messages.push(to_wire_message(m, cache_system_prompt))
     }
     let wire_tools: Vec<WireTool> = []
     for t in tools {
@@ -158,6 +222,7 @@ pub fn build_chat_request_json(model: str, messages: Vec<ChatMsg>, tools: Vec<To
     let request: WireChatRequest = WireChatRequest {
         model: model.clone(),
         messages: wire_messages,
+        prompt_cache_key,
         tools: wire_tools,
     }
     std.json.encode<WireChatRequest>(request)
@@ -193,9 +258,18 @@ priv struct ApiChoice {
 }
 
 @derive(std.Json)
+priv struct ApiPromptTokensDetails {
+    cached_tokens: i64 = 0
+    cache_write_tokens: i64 = 0
+}
+
+@derive(std.Json)
 priv struct ApiUsage {
     prompt_tokens: i64 = 0
     completion_tokens: i64 = 0
+    prompt_tokens_details: Option<ApiPromptTokensDetails> = .None
+    cached_tokens: i64 = 0
+    prompt_cache_hit_tokens: i64 = 0
 }
 
 @derive(std.Json)
@@ -219,6 +293,21 @@ priv struct ApiResponse {
 /// Accepts a null or missing `message.content`, reads `message.tool_calls`,
 /// `finish_reason` and `usage.prompt_tokens`/`completion_tokens`, and surfaces a
 /// provider `error.message` as `LlmError.ApiError(0, message)`.
+priv fn cached_token_usage(usage: ApiUsage) -> (i64, i64) {
+    let fallback_cached_tokens: i64 = if usage.cached_tokens != 0i64 {
+        usage.cached_tokens
+    } else {
+        usage.prompt_cache_hit_tokens
+    }
+    let details: ApiPromptTokensDetails = usage.prompt_tokens_details ?? ApiPromptTokensDetails {}
+    let cached_prompt_tokens: i64 = if details.cached_tokens != 0i64 {
+        details.cached_tokens
+    } else {
+        fallback_cached_tokens
+    }
+    (cached_prompt_tokens, details.cache_write_tokens)
+}
+
 pub fn parse_chat_response_json(body: str) -> ChatResponse fails { LlmError } {
     let envelope: ApiErrorEnvelope = try {
         std.json.decode<ApiErrorEnvelope>(body)?
@@ -239,13 +328,15 @@ pub fn parse_chat_response_json(body: str) -> ChatResponse fails { LlmError } {
         fail LlmError.BadResponse("response has no choices")
     }
 
-    let prompt_tokens: i64 = parsed.usage.prompt_tokens
-    let completion_tokens: i64 = parsed.usage.completion_tokens
+    let ApiResponse { choices, usage } = move parsed
+    let prompt_tokens: i64 = usage.prompt_tokens
+    let completion_tokens: i64 = usage.completion_tokens
+    let (cached_prompt_tokens, cache_write_tokens) = cached_token_usage(usage)
 
     let content: str = ""
     let finish_reason: str = ""
     let tool_calls: Vec<ToolCall> = []
-    for choice in move parsed.choices {
+    for choice in move choices {
         let ApiChoice { message, finish_reason: reason } = move choice
         let ApiMessage { content: maybe_content, tool_calls: calls, role: _ } = move message
         content = maybe_content ?? ""
@@ -266,6 +357,8 @@ pub fn parse_chat_response_json(body: str) -> ChatResponse fails { LlmError } {
         finish_reason,
         prompt_tokens,
         completion_tokens,
+        cached_prompt_tokens,
+        cache_write_tokens,
     }
 }
 
@@ -308,10 +401,51 @@ pub fn chat_complete(
     messages: Vec<ChatMsg>,
     tools: Vec<ToolSpec>,
 ) -> ChatResponse needs { http.Client } fails { LlmError } {
-    let url: str = chat_completions_url(base_url)
-    let body: str = build_chat_request_json(model, messages, tools)
-    let bearer: Option<str> = if api_key.is_empty() { .None } else { .Some(api_key.clone()) }
+    chat_complete_with_session(
+        ProviderConfig {
+            base_url: base_url.clone(),
+            api_key: api_key.clone(),
+        },
+        model,
+        messages,
+        tools,
+        "",
+    )?
+}
+
+/// Sends one session-affine Chat Completions request and parses the reply.
+/// OpenRouter receives `x-session-id`; OpenAI receives its cache key in the body
+/// plus affinity headers. Other OpenAI-compatible endpoints get no extra fields.
+pub fn chat_complete_with_session(
+    provider: ProviderConfig,
+    model: str,
+    messages: Vec<ChatMsg>,
+    tools: Vec<ToolSpec>,
+    session_id: str,
+) -> ChatResponse needs { http.Client } fails { LlmError } {
+    let url: str = chat_completions_url(provider.base_url.clone())
+    let body: str = build_chat_request_json_for_provider(
+        provider.base_url.clone(),
+        model,
+        messages,
+        tools,
+        session_id.clone(),
+    )
+    let bearer: Option<str> = if provider.api_key.is_empty() {
+        .None
+    } else {
+        .Some(provider.api_key.clone())
+    }
     let headers: Vec<(str, str)> = [("X-Title", "blood-vibe")]
+    if !session_id.is_empty() {
+        if provider.base_url.contains("openrouter.ai") {
+            headers.push(("x-session-id", session_id.clone()))
+        }
+        if provider.base_url.contains("api.openai.com") {
+            headers.push(("session_id", session_id.clone()))
+            headers.push(("x-session-affinity", session_id.clone()))
+        }
+    }
     let options: http.RequestOptions = http.RequestOptions { bearer, headers }
 
     let response: http.ClientResponse = try {

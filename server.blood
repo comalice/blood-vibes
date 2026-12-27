@@ -381,8 +381,8 @@ priv fn chat(
     run_agent_rounds(session, now_ns, ts)?
 }
 
-/// The compact three-line `<runtime>` header that leads the system prompt so the
-/// model always knows which app, project and session it is running inside.
+/// The stable `<runtime>` suffix of the cached system-prompt prefix. Mutable
+/// title and approval state stay out so edits do not invalidate provider caches.
 pub fn build_runtime_header(
     project: Option<blood_vibe.store.Project>,
     session: blood_vibe.store.Session,
@@ -402,16 +402,10 @@ pub fn build_runtime_header(
         }
         .None => out.push("project: none (General chat)\n"),
     }
-    let edits: str = if session.auto_approve_edits == 0i64 { "off" } else { "on" }
-    let shell: str = if session.auto_approve_shell == 0i64 { "off" } else { "on" }
-    out.push("session: \"")
-    out.push(session.title.clone())
-    out.push("\" | model: ")
+    out.push("session: ")
+    out.push(session.id.clone())
+    out.push(" | model: ")
     out.push(session.model.clone())
-    out.push(" | auto_approve: edits=")
-    out.push(edits)
-    out.push(", shell=")
-    out.push(shell)
     out.push("\n</runtime>")
     out
 }
@@ -459,13 +453,13 @@ priv fn run_agent_rounds(
         [],
     )
     let skills_prompt: str = blood_vibe.skills.format_skills_prompt(active_skills)
-    let system_prompt: str = build_runtime_header(project.clone(), session.clone())
-    system_prompt.push("\n\n")
-    system_prompt.push("You are blood-vibe, a careful coding agent. Use the available tools when they help answer the user.")
+    let system_prompt: str = "You are blood-vibe, a careful coding agent. Use the available tools when they help answer the user."
     if !skills_prompt.is_empty() {
         system_prompt.push("\n\n")
         system_prompt.push(skills_prompt)
     }
+    system_prompt.push("\n\n")
+    system_prompt.push(build_runtime_header(project.clone(), session.clone()))
     let paused: bool = false
     for round in 0..4u64 {
         let messages: Vec<blood_vibe.llm.ChatMsg> = blood_vibe.agent.build_session_messages(
@@ -473,12 +467,15 @@ priv fn run_agent_rounds(
             system_prompt.clone(),
         )?
         let response: blood_vibe.llm.ChatResponse = try {
-            blood_vibe.llm.chat_complete(
-                provider.base_url.clone(),
-                provider.api_key.clone(),
+            blood_vibe.llm.chat_complete_with_session(
+                blood_vibe.llm.ProviderConfig {
+                    base_url: provider.base_url.clone(),
+                    api_key: provider.api_key.clone(),
+                },
                 model.clone(),
                 messages,
                 blood_vibe.llm.default_tool_specs(),
+                session.id.clone(),
             )?
         } catch {
             err => {

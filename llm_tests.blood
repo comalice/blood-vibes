@@ -2,6 +2,22 @@
 /// advertised coding-tool specs, and one stubbed Chat Completions exchange.
 namespace blood_vibe.llm;
 
+priv fn client_body_text(move request: http.ClientRequest) -> str {
+    match request.body {
+        http.ClientBody.Empty => "",
+        http.ClientBody.Bytes { data } => std.bytes.to_str(data) ?? "",
+        http.ClientBody.Text { data } => data.clone(),
+        http.ClientBody.Json { data } => data.clone(),
+    }
+}
+
+priv fn cache_test_messages() -> Vec<ChatMsg> {
+    [
+        ChatMsg { role: "system", content: "Stable system prompt", tool_call_id: "", tool_calls: [] },
+        ChatMsg { role: "user", content: "hello", tool_call_id: "", tool_calls: [] },
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // request JSON
 // ---------------------------------------------------------------------------
@@ -80,6 +96,74 @@ test "build_chat_request_json omits the tools array when there are no tools" {
     assert (doc.get("messages")?.len() == 1)
 }
 
+test "build_chat_request_json_for_provider scopes prompt_cache_key to OpenAI" {
+    let session_id: str = "1234567890123456789012345678901234567890123456789012345678901234SESSION"
+    let openai_body: str = build_chat_request_json_for_provider(
+        "https://api.openai.com/v1",
+        "gpt-test",
+        cache_test_messages(),
+        [],
+        session_id,
+    )
+    let openai_doc: std.json.Value = std.json.Value.parse(openai_body)?
+    let cache_key: str = openai_doc.get("prompt_cache_key")?.as_str() ?? ""
+    assert cache_key == "1234567890123456789012345678901234567890123456789012345678901234"
+    assert cache_key.len() == 64u64
+
+    for base_url in [
+        "https://openrouter.ai/api/v1",
+        "http://localhost:11434/v1",
+        "http://localhost:1234/v1",
+        "https://api.deepseek.com",
+    ] {
+        let body: str = build_chat_request_json_for_provider(
+            base_url,
+            "gpt-test",
+            cache_test_messages(),
+            [],
+            "session-1",
+        )
+        let doc: std.json.Value = std.json.Value.parse(body)?
+        assert doc.get_view("prompt_cache_key").is_none()
+    }
+}
+
+test "build_chat_request_json_for_provider adds Anthropic cache control only on OpenRouter" {
+    for model in ["anthropic/claude-sonnet", "~anthropic/claude-sonnet"] {
+        let body: str = build_chat_request_json_for_provider(
+            "https://openrouter.ai/api/v1",
+            model,
+            cache_test_messages(),
+            [],
+            "session-1",
+        )
+        let doc: std.json.Value = std.json.Value.parse(body)?
+        let content: std.json.Value = doc.get("messages")?.at(0)?.get("content")?
+        assert content.len() == 1u64
+        let part: std.json.Value = content.at(0)?
+        assert (part.get("type")?.as_str() ?? "") == "text"
+        assert (part.get("text")?.as_str() ?? "") == "Stable system prompt"
+        let cache_control: std.json.Value = part.get("cache_control")?
+        assert (cache_control.get("type")?.as_str() ?? "") == "ephemeral"
+        let user_content: std.json.Value = doc.get("messages")?.at(1)?.get("content")?
+        assert (user_content.as_str() ?? "") == "hello"
+    }
+
+    for base_url in ["https://openrouter.ai/api/v1", "http://localhost:11434/v1"] {
+        let model: str = if base_url.contains("openrouter.ai") { "openai/gpt-test" } else { "anthropic/claude-sonnet" }
+        let body: str = build_chat_request_json_for_provider(
+            base_url,
+            model,
+            cache_test_messages(),
+            [],
+            "session-1",
+        )
+        let doc: std.json.Value = std.json.Value.parse(body)?
+        let content: std.json.Value = doc.get("messages")?.at(0)?.get("content")?
+        assert (content.as_str() ?? "") == "Stable system prompt"
+    }
+}
+
 // ---------------------------------------------------------------------------
 // response JSON
 // ---------------------------------------------------------------------------
@@ -92,7 +176,33 @@ test "parse_chat_response_json reads assistant text and usage" {
     assert response.finish_reason == "stop"
     assert response.prompt_tokens == 12
     assert response.completion_tokens == 7
+    assert response.cached_prompt_tokens == 0i64
+    assert response.cache_write_tokens == 0i64
     assert response.tool_calls.len() == 0
+}
+
+test "parse_chat_response_json reads nested cached usage without reducing prompt tokens" {
+    let body: str = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":7,\"cached_tokens\":9,\"prompt_cache_hit_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":25}}}"
+    let response: ChatResponse = parse_chat_response_json(body)?
+
+    assert response.prompt_tokens == 100i64
+    assert response.completion_tokens == 7i64
+    assert response.cached_prompt_tokens == 40i64
+    assert response.cache_write_tokens == 25i64
+}
+
+test "parse_chat_response_json supports top-level cached token fallbacks" {
+    let openrouter_body: str = "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":50,\"cached_tokens\":17,\"prompt_cache_hit_tokens\":23,\"prompt_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":5}}}"
+    let openrouter: ChatResponse = parse_chat_response_json(openrouter_body)?
+    assert openrouter.prompt_tokens == 50i64
+    assert openrouter.cached_prompt_tokens == 17i64
+    assert openrouter.cache_write_tokens == 5i64
+
+    let deepseek_body: str = "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":60,\"prompt_cache_hit_tokens\":23}}"
+    let deepseek: ChatResponse = parse_chat_response_json(deepseek_body)?
+    assert deepseek.prompt_tokens == 60i64
+    assert deepseek.cached_prompt_tokens == 23i64
+    assert deepseek.cache_write_tokens == 0i64
 }
 
 test "parse_chat_response_json accepts null content and reads tool calls" {
@@ -211,5 +321,60 @@ test "chat_complete posts to the joined endpoint with X-Title and bearer auth" {
         assert recorded.len() == 1
         assert (recorded[0].headers.get("X-Title") ?? "") == "blood-vibe"
         assert (recorded[0].headers.get("Authorization") ?? "") == "Bearer sk-test"
+        assert (recorded[0].headers.get("x-session-id") ?? "") == ""
+    }
+}
+
+test "chat_complete_with_session sends OpenRouter session affinity" {
+    provide { http.Client.Stub(.empty()) } {
+        let reply: str = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}"
+        http.ClientStubCtrl.on_post("/api/v1/chat/completions", 200, reply)
+
+        let response: ChatResponse = chat_complete_with_session(
+            ProviderConfig {
+                base_url: "https://openrouter.ai/api/v1",
+                api_key: "sk-test",
+            },
+            "anthropic/claude-sonnet",
+            cache_test_messages(),
+            [],
+            "session-123",
+        )?
+        assert response.content == "pong"
+
+        let recorded: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1u64
+        assert (recorded[0].headers.get("x-session-id") ?? "") == "session-123"
+        let doc: std.json.Value = std.json.Value.parse(client_body_text(recorded[0].clone()))?
+        assert doc.get_view("prompt_cache_key").is_none()
+        let content: std.json.Value = doc.get("messages")?.at(0)?.get("content")?
+        assert content.at(0)?.get("cache_control")?.get("type")?.as_str() == .Some("ephemeral")
+    }
+}
+
+test "chat_complete_with_session sends OpenAI cache key and affinity headers" {
+    provide { http.Client.Stub(.empty()) } {
+        let reply: str = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}"
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, reply)
+        let session_id: str = "1234567890123456789012345678901234567890123456789012345678901234SESSION"
+
+        let response: ChatResponse = chat_complete_with_session(
+            ProviderConfig {
+                base_url: "https://api.openai.com/v1",
+                api_key: "sk-test",
+            },
+            "gpt-test",
+            cache_test_messages(),
+            [],
+            session_id.clone(),
+        )?
+        assert response.content == "pong"
+
+        let recorded: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1u64
+        assert (recorded[0].headers.get("session_id") ?? "") == session_id
+        assert (recorded[0].headers.get("x-session-affinity") ?? "") == session_id
+        let doc: std.json.Value = std.json.Value.parse(client_body_text(recorded[0].clone()))?
+        assert (doc.get("prompt_cache_key")?.as_str() ?? "") == "1234567890123456789012345678901234567890123456789012345678901234"
     }
 }
