@@ -295,6 +295,14 @@ pub fn render_files_stage(project_id: str) -> str needs { sql.Db } fails { sql.E
     out
 }
 
+/// Full-width Runs & Workflows stage shown in `#center-stage` when the user
+/// clicks the Runs sidebar tab or the Workflows button.
+pub fn render_runs_stage(project_id: str, session_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let body: str = render_rail_runs_for(project_id, session_id)?
+    let bar: str = detail_stage_bar("Runs & Workflows")
+    "<section class=\"center-pane\">${bar}<div class=\"drawer-section\">${body}</div></section>"
+}
+
 /// Full-width placeholder stage shown in `#center-stage` when the user clicks
 /// the Memory sidebar tab so the main pane stays coherent with the sidebar.
 pub fn render_memory_stage(project_id: str) -> str needs { sql.Db } fails { sql.Error } {
