@@ -148,7 +148,7 @@ priv fn has_tool(specs: Vec<ToolSpec>, wanted: str) -> bool {
 
 test "default_tool_specs contains the core coding tools" {
     let specs: Vec<ToolSpec> = default_tool_specs()
-    assert specs.len() == 16
+    assert specs.len() == 29
     assert has_tool(specs, "list_files")
     assert has_tool(specs, "read_file")
     assert has_tool(specs, "edit_file")
@@ -162,9 +162,22 @@ test "default_tool_specs contains the core coding tools" {
     assert has_tool(specs, "job_stop")
     assert has_tool(specs, "schedule_notification")
     assert has_tool(specs, "schedule_wake")
+    assert has_tool(specs, "list_scheduled")
+    assert has_tool(specs, "cancel_scheduled")
     assert has_tool(specs, "workflow_launch")
     assert has_tool(specs, "workflow_status")
     assert has_tool(specs, "workflow_list")
+    assert has_tool(specs, "workflow_send_event")
+    assert has_tool(specs, "workflow_cancel")
+    assert has_tool(specs, "harness_status")
+    assert has_tool(specs, "write_file")
+    assert has_tool(specs, "project_list")
+    assert has_tool(specs, "project_create")
+    assert has_tool(specs, "project_update")
+    assert has_tool(specs, "session_move_project")
+    assert has_tool(specs, "skill_list")
+    assert has_tool(specs, "skill_create")
+    assert has_tool(specs, "skill_toggle")
 }
 
 test "default_tool_specs schemas are valid JSON objects" {

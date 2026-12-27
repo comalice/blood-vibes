@@ -377,6 +377,41 @@ priv fn chat(
     run_agent_rounds(session, now_ns, ts)?
 }
 
+/// The compact three-line `<runtime>` header that leads the system prompt so the
+/// model always knows which app, project and session it is running inside.
+pub fn build_runtime_header(
+    project: Option<blood_vibe.store.Project>,
+    session: blood_vibe.store.Session,
+) -> str {
+    let out: str = std.text.with_capacity(192)
+    out.push("<runtime>\n")
+    out.push("app: blood-vibe v0.1.0\n")
+    match project {
+        .Some(p) => {
+            out.push("project: ")
+            out.push(p.name.clone())
+            out.push(" (")
+            out.push(p.root_path.clone())
+            out.push(", shell: ")
+            out.push(p.default_shell.clone())
+            out.push(")\n")
+        }
+        .None => out.push("project: none (General chat)\n"),
+    }
+    let edits: str = if session.auto_approve_edits == 0i64 { "off" } else { "on" }
+    let shell: str = if session.auto_approve_shell == 0i64 { "off" } else { "on" }
+    out.push("session: \"")
+    out.push(session.title.clone())
+    out.push("\" | model: ")
+    out.push(session.model.clone())
+    out.push(" | auto_approve: edits=")
+    out.push(edits)
+    out.push(", shell=")
+    out.push(shell)
+    out.push("\n</runtime>")
+    out
+}
+
 /// Bounded multi-round agent turn shared by new messages and post-approval
 /// continuation. Resolves the model and skills, records each assistant/tool
 /// message, and stops as soon as a tool call needs approval.
@@ -420,7 +455,9 @@ priv fn run_agent_rounds(
         [],
     )
     let skills_prompt: str = blood_vibe.skills.format_skills_prompt(active_skills)
-    let system_prompt: str = "You are blood-vibe, a careful coding agent. Use the available tools when they help answer the user."
+    let system_prompt: str = build_runtime_header(project.clone(), session.clone())
+    system_prompt.push("\n\n")
+    system_prompt.push("You are blood-vibe, a careful coding agent. Use the available tools when they help answer the user.")
     if !skills_prompt.is_empty() {
         system_prompt.push("\n\n")
         system_prompt.push(skills_prompt)

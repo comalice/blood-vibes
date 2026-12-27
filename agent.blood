@@ -66,6 +66,143 @@ priv struct RunShellArgs {
 }
 
 @derive(std.Json)
+priv struct WriteFileArgs {
+    path: str
+    content: str
+}
+
+@derive(std.Json)
+priv struct ProjectCreateArgs {
+    name: str
+    root_path: str
+    default_shell: str = ""
+    create_dir: bool = false
+    attach_session: bool = false
+}
+
+@derive(std.Json)
+priv struct ProjectUpdateArgs {
+    project_id: str
+    name: str = ""
+    root_path: str = ""
+    default_shell: str = ""
+    default_model: str = ""
+}
+
+@derive(std.Json)
+priv struct SessionMoveArgs {
+    project_id: str = ""
+}
+
+@derive(std.Json)
+priv struct SkillCreateArgs {
+    scope: str
+    scope_id: str = ""
+    name: str
+    description: str = ""
+    body: str = ""
+}
+
+@derive(std.Json)
+priv struct SkillToggleArgs {
+    id: str
+    enabled: bool
+}
+
+@derive(std.Json)
+priv struct MemorySearchArgs {
+    query: str
+    scope: str = "project"
+    session: str = ""
+    limit: u64 = 0
+}
+
+@derive(std.Json)
+priv struct MemoryExpandArgs {
+    id: str
+    offset: u64 = 0
+    max_chars: u64 = 0
+    include_replies: bool = false
+}
+
+@derive(std.Json)
+priv struct JobLaunchArgs {
+    id: str = ""
+    group: str = ""
+    command: str = ""
+    argv: Vec<str> = []
+    cwd: str = ""
+    wake_prompt: str = ""
+}
+
+@derive(std.Json)
+priv struct JobStatusArgs {
+    id: str
+}
+
+@derive(std.Json)
+priv struct JobListArgs {
+    group: str = ""
+    all_sessions: bool = false
+}
+
+@derive(std.Json)
+priv struct JobStopArgs {
+    id: str
+}
+
+@derive(std.Json)
+priv struct ScheduleNotificationArgs {
+    message: str
+    title: str = ""
+    when: str = ""
+    recurring: str = ""
+}
+
+@derive(std.Json)
+priv struct ScheduleWakeArgs {
+    prompt: str
+    session: str = ""
+    when: str = ""
+    model: str = ""
+}
+
+@derive(std.Json)
+priv struct CancelScheduledArgs {
+    id: str
+}
+
+@derive(std.Json)
+priv struct WorkflowLaunchArgs {
+    chart: str
+    group: str = ""
+    cwd: str = ""
+    input_json: str = ""
+}
+
+@derive(std.Json)
+priv struct WorkflowStatusArgs {
+    id: str
+}
+
+@derive(std.Json)
+priv struct WorkflowListArgs {
+    group: str = ""
+    kind: str = ""
+}
+
+@derive(std.Json)
+priv struct WorkflowEventArgs {
+    id: str
+    event: str
+}
+
+@derive(std.Json)
+priv struct WorkflowCancelArgs {
+    id: str
+}
+
+@derive(std.Json)
 priv struct StoredToolCall {
     id: str = ""
     name: str = ""
@@ -151,6 +288,277 @@ priv fn execute_shell(project: blood_vibe.store.Project, args: RunShellArgs) -> 
     "exit=${result.exit_code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}"
 }
 
+// ---------------------------------------------------------------------------
+// Harness status, projects, writes and skills
+// ---------------------------------------------------------------------------
+
+priv fn flag_text(value: i64) -> str {
+    if value == 0i64 {
+        "off"
+    } else {
+        "on"
+    }
+}
+
+priv fn host_default_shell() -> str {
+    if std.os.target() is .Windows {
+        "cmd.exe"
+    } else {
+        "sh"
+    }
+}
+
+priv fn fs_exists(abs: str) -> bool needs { std.sys.Fs } fails { AgentError } {
+    try {
+        std.sys.Fs.exists(abs)?
+    } catch {
+        err => fail .Message("filesystem check failed: ${err}"),
+    }
+}
+
+/// Resolve a project root, anchoring relative paths under the configured
+/// default projects directory.
+priv fn resolve_project_root(raw: str, default_dir: str) -> str {
+    if raw.is_empty() {
+        return default_dir.clone()
+    }
+    if std.path.is_fully_qualified_win(raw) {
+        return std.path.normalize_in(std.path.PathFlavor.Windows, raw)
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, raw) {
+        return std.path.normalize_in(flavor, raw)
+    }
+    if default_dir.is_empty() {
+        return raw.clone()
+    }
+    let base: str = std.path.normalize_in(flavor, default_dir)
+    std.path.normalize_in(flavor, std.path.join_in(flavor, base, raw))
+}
+
+priv fn plan_write(project_root: str, args: WriteFileArgs) -> blood_vibe.tools_fs.EditPlan
+    needs { std.sys.Fs }
+    fails { AgentError }
+{
+    try {
+        blood_vibe.tools_fs.plan_write_file(project_root, args.path, args.content)?
+    } catch {
+        err => fail .Message("write_file failed: ${err}"),
+    }
+}
+
+priv fn write_success(path: str, diff: str) -> str {
+    "Wrote ${path}\n${diff}"
+}
+
+priv fn create_project_from_args(
+    args: ProjectCreateArgs,
+    project_id: str,
+    session_id: str,
+    now_ms: i64,
+) -> str needs { std.sys.Fs, sql.Db } fails { AgentError } {
+    let default_dir: str = (try {
+        blood_vibe.store.get_app_setting("default_projects_dir")?
+    } catch {
+        err => fail .Message("project_create failed: ${err}"),
+    }) ?? ""
+    let root: str = resolve_project_root(args.root_path.clone(), default_dir)
+    if args.create_dir && !root.is_empty() && !fs_exists(root)? {
+        let _ = try {
+            std.sys.Fs.make_dir_all(root)?
+        } catch {
+            err => fail .Message("project_create failed: ${err}"),
+        }
+    }
+    let shell: str = if args.default_shell.is_empty() {
+        host_default_shell()
+    } else {
+        args.default_shell.clone()
+    }
+    let project: blood_vibe.store.Project = blood_vibe.store.Project {
+        id: project_id.clone()
+        name: args.name.clone()
+        root_path: root.clone()
+        default_shell: shell
+        default_provider_id: ""
+        default_model: ""
+        created_at: now_ms
+        last_opened_at: 0i64
+        archived: 0i64
+    }
+    let _ = try {
+        blood_vibe.store.create_project(project.clone())?
+    } catch {
+        err => fail .Message("project_create failed: ${err}"),
+    }
+    if args.attach_session && !session_id.is_empty() {
+        let _ = try {
+            blood_vibe.store.update_session_project(session_id, project.id.clone(), now_ms)?
+        } catch {
+            err => fail .Message("project_create failed: ${err}"),
+        }
+    }
+    "Created project ${project.name} (${project.id}) at ${project.root_path}"
+}
+
+priv fn harness_status_text(
+    project: Option<blood_vibe.store.Project>,
+    session: blood_vibe.store.Session,
+) -> str needs { sql.Db, std.sys.Fs } fails { AgentError } {
+    let default_dir: str = (try {
+        blood_vibe.store.get_app_setting("default_projects_dir")?
+    } catch {
+        err => fail .Message("harness_status failed: ${err}"),
+    }) ?? ""
+
+    let out: str = std.text.with_capacity(768)
+    out.push("harness blood-vibe v0.1.0\n")
+    out.push("default_projects_dir: ")
+    out.push(default_dir)
+    out.push("\nsession.id: ")
+    out.push(session.id.clone())
+    out.push("\nsession.title: ")
+    out.push(session.title.clone())
+    out.push("\nsession.project_id: ")
+    out.push(session.project_id.clone())
+    out.push("\nsession.model: ")
+    out.push(session.model.clone())
+    out.push("\nsession.auto_approve_edits: ")
+    out.push(flag_text(session.auto_approve_edits))
+    out.push("\nsession.auto_approve_shell: ")
+    out.push(flag_text(session.auto_approve_shell))
+    out.push("\n")
+
+    match project.clone() {
+        .Some(p) => {
+            out.push("project.name: ")
+            out.push(p.name.clone())
+            out.push("\nproject.root_path: ")
+            out.push(p.root_path.clone())
+            out.push("\nproject.default_shell: ")
+            out.push(p.default_shell.clone())
+            out.push("\n")
+        }
+        .None => out.push("project: none (General chat)\n"),
+    }
+
+    let providers: Vec<blood_vibe.store.Provider> = try {
+        blood_vibe.store.list_providers()?
+    } catch {
+        err => fail .Message("harness_status failed: ${err}"),
+    }
+    for provider in providers {
+        out.push("provider: ")
+        out.push(provider.name.clone())
+        out.push(" | ")
+        out.push(provider.base_url.clone())
+        out.push("\n")
+    }
+
+    let roles: Vec<blood_vibe.store.ModelRole> = try {
+        blood_vibe.store.list_model_roles()?
+    } catch {
+        err => fail .Message("harness_status failed: ${err}"),
+    }
+    for role in roles {
+        out.push("model_role: ")
+        out.push(role.role.clone())
+        out.push(" | ")
+        out.push(role.model_id.clone())
+        out.push("\n")
+    }
+
+    let projects: Vec<blood_vibe.store.Project> = try {
+        blood_vibe.store.list_archived_projects(0i64)?
+    } catch {
+        err => fail .Message("harness_status failed: ${err}"),
+    }
+    let models: Vec<blood_vibe.store.ModelEntry> = try {
+        blood_vibe.store.list_models()?
+    } catch {
+        err => fail .Message("harness_status failed: ${err}"),
+    }
+    let jobs: Vec<blood_vibe.store.Job> = try {
+        blood_vibe.store.list_jobs()?
+    } catch {
+        err => fail .Message("harness_status failed: ${err}"),
+    }
+    let workflows: Vec<blood_vibe.store.WorkflowRun> = try {
+        blood_vibe.store.list_workflow_runs()?
+    } catch {
+        err => fail .Message("harness_status failed: ${err}"),
+    }
+    let schedules: Vec<blood_vibe.store.Schedule> = try {
+        blood_vibe.store.list_active_schedules()?
+    } catch {
+        err => fail .Message("harness_status failed: ${err}"),
+    }
+    let unread: i64 = try {
+        blood_vibe.store.count_unread_alerts()?
+    } catch {
+        err => fail .Message("harness_status failed: ${err}"),
+    }
+    out.push("count.projects: ")
+    out.push("${projects.len()}")
+    out.push("\ncount.models: ")
+    out.push("${models.len()}")
+    out.push("\ncount.jobs: ")
+    out.push("${jobs.len()}")
+    out.push("\ncount.workflows: ")
+    out.push("${workflows.len()}")
+    out.push("\ncount.schedules: ")
+    out.push("${schedules.len()}")
+    out.push("\ncount.unread_alerts: ")
+    out.push("${unread}")
+    out.push("\n")
+
+    let project_root: str = match project {
+        .Some(p) => p.root_path.clone(),
+        .None => "".clone(),
+    }
+    let active: Vec<blood_vibe.skills.LoadedSkill> = blood_vibe.skills.resolve_skills(
+        "",
+        session.project_id.clone(),
+        project_root,
+        [],
+    )
+    for skill in active {
+        out.push("skill.active: ")
+        out.push(skill.name.clone())
+        out.push(" (")
+        out.push(skill.source.clone())
+        out.push(")\n")
+    }
+    out
+}
+
+priv fn resolve_workflow_def(chart: str, project_root: str) -> blood_vibe.runs.WorkflowDef
+    needs { std.sys.Fs }
+    fails { AgentError }
+{
+    if chart.ends_with(".json") {
+        let text: str = try {
+            std.sys.Fs.read_text(chart)?
+        } catch {
+            std.sys.IoError { .. } => fail .Message("workflow_launch failed: could not read ${chart}"),
+            std.Malformed { .. } => fail .Message("workflow_launch failed: ${chart} is not UTF-8 text"),
+        }
+        let def: blood_vibe.runs.WorkflowDef = try {
+            blood_vibe.runs.parse_workflow_def(text)?
+        } catch {
+            err => fail .Message("workflow_launch failed: ${err}"),
+        }
+        return def
+    }
+    let defs: Vec<blood_vibe.runs.WorkflowDef> = blood_vibe.runs.load_workflows(project_root, "")
+    for def in defs {
+        if chart.is_empty() || def.id == chart || def.name == chart {
+            return def.clone()
+        }
+    }
+    fail .Message("workflow not found: ${chart}")
+}
+
 priv fn save_approval(approval: blood_vibe.store.PendingApproval, title: str) needs { sql.Db } fails { AgentError } {
     let _ = try {
         blood_vibe.store.create_pending_approval(approval)?
@@ -209,6 +617,486 @@ priv fn dispatch_tool_inner(
     now_ms: i64,
     next_id: str,
 ) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, sql.Db } fails { AgentError } {
+    if call.name == "harness_status" {
+        let text: str = harness_status_text(project.clone(), session.clone())?
+        return .Completed(text)
+    }
+
+    if call.name == "write_file" {
+        let project: blood_vibe.store.Project = require_project(project)?
+        let args: WriteFileArgs = parse_args(call.arguments_json, "write_file")?
+        let plan: blood_vibe.tools_fs.EditPlan = plan_write(project.root_path.clone(), args)?
+        if session.auto_approve_edits != 0 {
+            apply_edit(plan)?
+            return .Completed(write_success(args.path, plan.unified_diff))
+        }
+        let approval: blood_vibe.store.PendingApproval = blood_vibe.store.PendingApproval {
+            id: next_id.clone(),
+            session_id: session.id.clone(),
+            project_id: project.id.clone(),
+            kind: "write",
+            summary: "Write ${args.path}",
+            diff_or_cmd: plan.unified_diff.clone(),
+            payload_json: call.arguments_json.clone(),
+            status: "pending",
+            created_at: now_ms,
+        }
+        save_approval(approval, "Approval needed: Write ${args.path}")?
+        return .AwaitingApproval(approval)
+    }
+
+    if call.name == "project_list" {
+        let projects: Vec<blood_vibe.store.Project> = try {
+            blood_vibe.store.list_archived_projects(0i64)?
+        } catch {
+            err => fail .Message("project_list failed: ${err}"),
+        }
+        let out: str = std.text.with_capacity(128)
+        for p in projects {
+            out.push(p.id.clone())
+            out.push(" | ")
+            out.push(p.name.clone())
+            out.push(" | ")
+            out.push(p.root_path.clone())
+            out.push(" | ")
+            out.push(p.default_shell.clone())
+            out.push("\n")
+        }
+        return .Completed(out)
+    }
+
+    if call.name == "project_create" {
+        let args: ProjectCreateArgs = parse_args(call.arguments_json, "project_create")?
+        if session.auto_approve_edits != 0 {
+            let text: str = create_project_from_args(args, next_id.clone(), session.id.clone(), now_ms)?
+            return .Completed(text)
+        }
+        let summary: str = "Create project ${args.name}"
+        let approval: blood_vibe.store.PendingApproval = blood_vibe.store.PendingApproval {
+            id: next_id.clone(),
+            session_id: session.id.clone(),
+            project_id: session.project_id.clone(),
+            kind: "project_create",
+            summary: summary.clone(),
+            diff_or_cmd: "root_path: ${args.root_path}",
+            payload_json: call.arguments_json.clone(),
+            status: "pending",
+            created_at: now_ms,
+        }
+        save_approval(approval, "Approval needed: ${summary}")?
+        return .AwaitingApproval(approval)
+    }
+
+    if call.name == "project_update" {
+        let args: ProjectUpdateArgs = parse_args(call.arguments_json, "project_update")?
+        let found: Option<blood_vibe.store.Project> = try {
+            blood_vibe.store.get_project(args.project_id.clone())?
+        } catch {
+            err => fail .Message("project_update failed: ${err}"),
+        }
+        let .Some(existing) = found else {
+            return .Failed("project not found: ${args.project_id}")
+        }
+        let name: str = if args.name.is_empty() { existing.name.clone() } else { args.name.clone() }
+        let root_path: str = if args.root_path.is_empty() {
+            existing.root_path.clone()
+        } else {
+            args.root_path.clone()
+        }
+        let default_shell: str = if args.default_shell.is_empty() {
+            existing.default_shell.clone()
+        } else {
+            args.default_shell.clone()
+        }
+        let default_model: str = if args.default_model.is_empty() {
+            existing.default_model.clone()
+        } else {
+            args.default_model.clone()
+        }
+        let _ = try {
+            blood_vibe.store.update_project_settings(
+                args.project_id.clone(),
+                name.clone(),
+                root_path,
+                default_shell,
+                existing.default_provider_id.clone(),
+                default_model,
+            )?
+        } catch {
+            err => fail .Message("project_update failed: ${err}"),
+        }
+        return .Completed("Updated project ${args.project_id} (${name})")
+    }
+
+    if call.name == "session_move_project" {
+        let args: SessionMoveArgs = parse_args(call.arguments_json, "session_move_project")?
+        if !args.project_id.is_empty() {
+            let found: Option<blood_vibe.store.Project> = try {
+                blood_vibe.store.get_project(args.project_id.clone())?
+            } catch {
+                err => fail .Message("session_move_project failed: ${err}"),
+            }
+            if found is .None {
+                return .Failed("project not found: ${args.project_id}")
+            }
+        }
+        let _ = try {
+            blood_vibe.store.update_session_project(session.id.clone(), args.project_id.clone(), now_ms)?
+        } catch {
+            err => fail .Message("session_move_project failed: ${err}"),
+        }
+        let target: str = if args.project_id.is_empty() { "General".clone() } else { args.project_id.clone() }
+        return .Completed("Moved session ${session.id} to ${target}")
+    }
+
+    if call.name == "skill_list" {
+        let skills: Vec<blood_vibe.store.Skill> = try {
+            blood_vibe.store.list_skills()?
+        } catch {
+            err => fail .Message("skill_list failed: ${err}"),
+        }
+        let out: str = std.text.with_capacity(128)
+        for s in skills {
+            let state: str = if s.enabled == 0i64 { "disabled" } else { "enabled" }
+            out.push(s.id.clone())
+            out.push(" | ")
+            out.push(s.scope.clone())
+            out.push("/")
+            out.push(s.scope_id.clone())
+            out.push(" | ")
+            out.push(s.name.clone())
+            out.push(" | ")
+            out.push(state)
+            out.push("\n")
+        }
+        return .Completed(out)
+    }
+
+    if call.name == "skill_create" {
+        let args: SkillCreateArgs = parse_args(call.arguments_json, "skill_create")?
+        let skill: blood_vibe.store.Skill = blood_vibe.store.Skill {
+            id: next_id.clone()
+            scope: args.scope.clone()
+            scope_id: args.scope_id.clone()
+            name: args.name.clone()
+            description: args.description.clone()
+            body: args.body.clone()
+            enabled: 1i64
+            created_at: now_ms
+            updated_at: now_ms
+        }
+        let _ = try {
+            blood_vibe.store.create_skill(skill)?
+        } catch {
+            err => fail .Message("skill_create failed: ${err}"),
+        }
+        return .Completed("Created skill ${args.name} (${next_id})")
+    }
+
+    if call.name == "skill_toggle" {
+        let args: SkillToggleArgs = parse_args(call.arguments_json, "skill_toggle")?
+        let enabled: i64 = if args.enabled { 1i64 } else { 0i64 }
+        let _ = try {
+            blood_vibe.store.set_skill_enabled(args.id.clone(), enabled, now_ms)?
+        } catch {
+            err => fail .Message("skill_toggle failed: ${err}"),
+        }
+        return .Completed("Set skill ${args.id} enabled=${enabled}")
+    }
+
+    if call.name == "memory_search" {
+        let args: MemorySearchArgs = parse_args(call.arguments_json, "memory_search")?
+        let all_projects: bool = args.scope == "all"
+        let hits: Vec<blood_vibe.memory.MemoryHit> = try {
+            blood_vibe.memory.memory_search(
+                args.query.clone(),
+                session.project_id.clone(),
+                all_projects,
+                args.session.clone(),
+                args.limit,
+            )?
+        } catch {
+            err => fail .Message("memory_search failed: ${err}"),
+        }
+        let out: str = std.text.with_capacity(128)
+        for hit in hits {
+            out.push(hit.message_id.clone())
+            out.push(" | ")
+            out.push(hit.session_id.clone())
+            out.push(" | ")
+            out.push(hit.role.clone())
+            out.push(" | ")
+            out.push(hit.snippet.clone())
+            out.push("\n")
+        }
+        return .Completed(out)
+    }
+
+    if call.name == "memory_expand" {
+        let args: MemoryExpandArgs = parse_args(call.arguments_json, "memory_expand")?
+        let expanded: blood_vibe.memory.MemoryExpansion = try {
+            blood_vibe.memory.memory_expand(
+                args.id.clone(),
+                args.offset,
+                args.max_chars,
+                args.include_replies,
+            )?
+        } catch {
+            err => fail .Message("memory_expand failed: ${err}"),
+        }
+        return .Completed(expanded.text.clone())
+    }
+
+    if call.name == "job_launch" {
+        let project: blood_vibe.store.Project = require_project(project)?
+        let args: JobLaunchArgs = parse_args(call.arguments_json, "job_launch")?
+        let command: str = if !args.command.is_empty() {
+            args.command.clone()
+        } else {
+            std.text.join(args.argv.clone(), " ")
+        }
+        if command.trim().is_empty() {
+            fail .Message("job_launch failed: empty command")
+        }
+        let job_id: str = if args.id.is_empty() { next_id.clone() } else { args.id.clone() }
+        let group: str = if args.group.is_empty() { "agent".clone() } else { args.group.clone() }
+        let cwd: str = if args.cwd.is_empty() { project.root_path.clone() } else { args.cwd.clone() }
+        let log_dir: str = std.path.join(project.root_path.clone(), ".blood")
+        let job: blood_vibe.store.Job = try {
+            blood_vibe.runs.job_launch(
+                job_id.clone(),
+                project.id.clone(),
+                session.id.clone(),
+                group,
+                command,
+                project.default_shell.clone(),
+                cwd,
+                log_dir,
+                args.wake_prompt.clone(),
+                now_ms,
+            )?
+        } catch {
+            err => fail .Message("job_launch failed: ${err}"),
+        }
+        return .Completed("Launched job ${job.id} status=${job.status}")
+    }
+
+    if call.name == "job_status" {
+        let args: JobStatusArgs = parse_args(call.arguments_json, "job_status")?
+        let found: Option<blood_vibe.store.Job> = try {
+            blood_vibe.store.get_job(args.id.clone())?
+        } catch {
+            err => fail .Message("job_status failed: ${err}"),
+        }
+        let .Some(job) = found else {
+            return .Failed("job not found: ${args.id}")
+        }
+        return .Completed("${job.id} | ${job.status} | exit=${job.exit_code} | ${job.log_path}")
+    }
+
+    if call.name == "job_list" {
+        let args: JobListArgs = parse_args(call.arguments_json, "job_list")?
+        let jobs: Vec<blood_vibe.store.Job> = try {
+            blood_vibe.store.list_jobs()?
+        } catch {
+            err => fail .Message("job_list failed: ${err}"),
+        }
+        let out: str = std.text.with_capacity(128)
+        for job in jobs {
+            if !args.group.is_empty() && job.group_name != args.group {
+                continue
+            }
+            if !args.all_sessions && job.session_id != session.id {
+                continue
+            }
+            out.push(job.id.clone())
+            out.push(" | ")
+            out.push(job.status.clone())
+            out.push(" | ")
+            out.push(job.group_name.clone())
+            out.push("\n")
+        }
+        return .Completed(out)
+    }
+
+    if call.name == "job_stop" {
+        let args: JobStopArgs = parse_args(call.arguments_json, "job_stop")?
+        let job: blood_vibe.store.Job = try {
+            blood_vibe.runs.job_cancel(args.id.clone(), now_ms)?
+        } catch {
+            err => fail .Message("job_stop failed: ${err}"),
+        }
+        return .Completed("Stopped job ${job.id} status=${job.status}")
+    }
+
+    if call.name == "schedule_notification" {
+        let args: ScheduleNotificationArgs = parse_args(call.arguments_json, "schedule_notification")?
+        let spec: str = if !args.recurring.is_empty() {
+            args.recurring.clone()
+        } else {
+            args.when.clone()
+        }
+        let title: str = if args.title.is_empty() { "Notification".clone() } else { args.title.clone() }
+        let schedule: blood_vibe.store.Schedule = try {
+            blood_vibe.runs.schedule_create(
+                next_id.clone(),
+                "notification",
+                session.project_id.clone(),
+                session.id.clone(),
+                spec,
+                title,
+                args.message.clone(),
+                "",
+                now_ms,
+            )?
+        } catch {
+            err => fail .Message("schedule_notification failed: ${err}"),
+        }
+        return .Completed("Scheduled ${schedule.id} at ${schedule.next_run_ms}")
+    }
+
+    if call.name == "schedule_wake" {
+        let args: ScheduleWakeArgs = parse_args(call.arguments_json, "schedule_wake")?
+        let target_session: str = if args.session.is_empty() {
+            session.id.clone()
+        } else {
+            args.session.clone()
+        }
+        let schedule: blood_vibe.store.Schedule = try {
+            blood_vibe.runs.schedule_create(
+                next_id.clone(),
+                "wake",
+                session.project_id.clone(),
+                target_session,
+                args.when.clone(),
+                "Wake session".clone(),
+                args.prompt.clone(),
+                args.model.clone(),
+                now_ms,
+            )?
+        } catch {
+            err => fail .Message("schedule_wake failed: ${err}"),
+        }
+        return .Completed("Scheduled wake ${schedule.id} at ${schedule.next_run_ms}")
+    }
+
+    if call.name == "list_scheduled" {
+        let schedules: Vec<blood_vibe.store.Schedule> = try {
+            blood_vibe.store.list_active_schedules()?
+        } catch {
+            err => fail .Message("list_scheduled failed: ${err}"),
+        }
+        let out: str = std.text.with_capacity(128)
+        for s in schedules {
+            out.push(s.id.clone())
+            out.push(" | ")
+            out.push(s.kind.clone())
+            out.push(" | ")
+            out.push(s.schedule_spec.clone())
+            out.push(" | ")
+            out.push(s.title.clone())
+            out.push("\n")
+        }
+        return .Completed(out)
+    }
+
+    if call.name == "cancel_scheduled" {
+        let args: CancelScheduledArgs = parse_args(call.arguments_json, "cancel_scheduled")?
+        let _ = try {
+            blood_vibe.store.set_schedule_active(args.id.clone(), 0i64)?
+        } catch {
+            err => fail .Message("cancel_scheduled failed: ${err}"),
+        }
+        return .Completed("Cancelled schedule ${args.id}")
+    }
+
+    if call.name == "workflow_launch" {
+        let args: WorkflowLaunchArgs = parse_args(call.arguments_json, "workflow_launch")?
+        let project_root: str = match project.clone() {
+            .Some(p) => p.root_path.clone(),
+            .None => "".clone(),
+        }
+        let def: blood_vibe.runs.WorkflowDef = resolve_workflow_def(args.chart.clone(), project_root)?
+        let def_json: str = std.json.encode<blood_vibe.runs.WorkflowDef>(def)
+        let context: str = if args.input_json.trim().is_empty() {
+            "{}".clone()
+        } else {
+            args.input_json.clone()
+        }
+        let run: blood_vibe.store.WorkflowRun = try {
+            blood_vibe.runs.workflow_launch(
+                next_id.clone(),
+                session.project_id.clone(),
+                session.id.clone(),
+                def_json,
+                context,
+                "",
+                now_ms,
+            )?
+        } catch {
+            err => fail .Message("workflow_launch failed: ${err}"),
+        }
+        return .Completed("Launched workflow ${run.id} status=${run.status} state=${run.current_state}")
+    }
+
+    if call.name == "workflow_status" {
+        let args: WorkflowStatusArgs = parse_args(call.arguments_json, "workflow_status")?
+        let found: Option<blood_vibe.store.WorkflowRun> = try {
+            blood_vibe.store.get_workflow_run(args.id.clone())?
+        } catch {
+            err => fail .Message("workflow_status failed: ${err}"),
+        }
+        let .Some(run) = found else {
+            return .Failed("workflow not found: ${args.id}")
+        }
+        return .Completed("${run.id} | ${run.workflow_name} | ${run.status} | ${run.current_state}")
+    }
+
+    if call.name == "workflow_list" {
+        let args: WorkflowListArgs = parse_args(call.arguments_json, "workflow_list")?
+        let runs: Vec<blood_vibe.store.WorkflowRun> = try {
+            blood_vibe.store.list_workflow_runs()?
+        } catch {
+            err => fail .Message("workflow_list failed: ${err}"),
+        }
+        let out: str = std.text.with_capacity(128)
+        for run in runs {
+            if !args.group.is_empty() && run.project_id != args.group {
+                continue
+            }
+            if !args.kind.is_empty() && run.workflow_name != args.kind {
+                continue
+            }
+            out.push(run.id.clone())
+            out.push(" | ")
+            out.push(run.workflow_name.clone())
+            out.push(" | ")
+            out.push(run.status.clone())
+            out.push("\n")
+        }
+        return .Completed(out)
+    }
+
+    if call.name == "workflow_send_event" {
+        let args: WorkflowEventArgs = parse_args(call.arguments_json, "workflow_send_event")?
+        let run: blood_vibe.store.WorkflowRun = try {
+            blood_vibe.runs.workflow_send_event(args.id.clone(), args.event.clone(), now_ms)?
+        } catch {
+            err => fail .Message("workflow_send_event failed: ${err}"),
+        }
+        return .Completed("Event ${args.event} on ${run.id} status=${run.status}")
+    }
+
+    if call.name == "workflow_cancel" {
+        let args: WorkflowCancelArgs = parse_args(call.arguments_json, "workflow_cancel")?
+        let run: blood_vibe.store.WorkflowRun = try {
+            blood_vibe.runs.workflow_send_event(args.id.clone(), "cancel", now_ms)?
+        } catch {
+            err => fail .Message("workflow_cancel failed: ${err}"),
+        }
+        return .Completed("Cancelled workflow ${run.id} status=${run.status}")
+    }
+
     if call.name == "list_files" {
         let project: blood_vibe.store.Project = require_project(project)?
         let args: ListFilesArgs = parse_args(call.arguments_json, "list_files")?
@@ -356,6 +1244,15 @@ priv fn resolve_approval_inner(approval_id: str, approve: bool, now_ms: i64) -> 
         return .Completed(text)
     }
 
+    if approval.kind == "project_create" {
+        let args: ProjectCreateArgs = parse_args(approval.payload_json, "project_create")?
+        let project_id: str = "${approval.id}:project"
+        let text: str = create_project_from_args(args, project_id, approval.session_id.clone(), now_ms)?
+        mark_status(approval.id, "approved")?
+        record_tool_message(approval, text, now_ms)?
+        return .Completed(text)
+    }
+
     let maybe_project: Option<blood_vibe.store.Project> = try {
         blood_vibe.store.get_project(approval.project_id)?
     } catch {
@@ -363,6 +1260,16 @@ priv fn resolve_approval_inner(approval_id: str, approve: bool, now_ms: i64) -> 
     }
     let .Some(project) = maybe_project else {
         return .Failed("project not found for approval: ${approval.project_id}")
+    }
+
+    if approval.kind == "write" {
+        let args: WriteFileArgs = parse_args(approval.payload_json, "write_file")?
+        let plan: blood_vibe.tools_fs.EditPlan = plan_write(project.root_path.clone(), args)?
+        apply_edit(plan)?
+        mark_status(approval.id, "approved")?
+        let text: str = write_success(args.path, plan.unified_diff)
+        record_tool_message(approval, text, now_ms)?
+        return .Completed(text)
     }
 
     if approval.kind == "edit" {

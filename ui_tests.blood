@@ -866,10 +866,13 @@ test "render_move_project_modal offers existing and new project forms" {
         assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
         assert blood_vibe.store.create_project(make_project("p-2", "Beta", "/work/beta"))? == 1
         assert blood_vibe.store.create_session(make_session("s-1", "p-1", "Hello", "gpt"))? == 1
+        assert blood_vibe.store.create_session(make_session("s-2", "", "General", "gpt"))? == 1
         let _ = blood_vibe.store.set_app_setting("default_projects_dir", "/work/default", 1i64)?
 
         let html: str = render_move_project_modal("s-1")?
         assert html.contains("Move to Project")
+        assert html.contains("Move out of project (to General)")
+        assert html.contains("<input type=\"hidden\" name=\"project_id\" value=\"\">")
         assert html.contains("hx-post=\"/sessions/s-1/move-project\"")
         assert html.contains("name=\"project_id\"")
         assert html.contains("<option value=\"\">No project (General)</option>")
@@ -880,6 +883,9 @@ test "render_move_project_modal offers existing and new project forms" {
         assert html.contains("name=\"new_project_shell\" placeholder=\"cmd.exe (Windows) or sh (Linux)\"")
         assert !html.contains("name=\"new_project_shell\" value=\"cmd.exe\"")
         assert html.contains("Create &amp; Move")
+
+        let general: str = render_move_project_modal("s-2")?
+        assert !general.contains("Move out of project (to General)")
 
         let missing: str = render_move_project_modal("nope")?
         assert missing.contains("Session not found.")

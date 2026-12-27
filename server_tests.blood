@@ -724,11 +724,41 @@ test "POST sessions chat injects resolved project skills into the system prompt"
         assert recorded.len() == 1u64
         let request_body: str = client_body_text(recorded[0].clone())
         assert request_body.contains("You are blood-vibe")
+        assert request_body.contains("<runtime>")
+        assert request_body.contains("app: blood-vibe v0.1.0")
+        assert request_body.contains("project: Alpha (/work/alpha, shell: sh)")
+        assert request_body.contains("session: \\\"Alpha chat\\\" | model: provider-model | auto_approve: edits=off, shell=off")
         assert request_body.contains("<skills>")
         assert request_body.contains("Project Guidance")
         assert request_body.contains("db:project")
         assert request_body.contains("Run the full test suite")
     }
+}
+
+test "build_runtime_header names the active project or General chat" {
+    let project: blood_vibe.store.Project = seed_project("project-1", "Alpha")
+    let session: blood_vibe.store.Session = seed_session("session-1", "project-1", "Alpha chat")
+    let header: str = build_runtime_header(.Some(project), session.clone())
+    assert header.starts_with("<runtime>")
+    assert header.ends_with("</runtime>")
+    assert header.contains("app: blood-vibe v0.1.0")
+    assert header.contains("project: Alpha (/work/alpha, shell: sh)")
+    assert header.contains("session: \"Alpha chat\" | model: provider-model | auto_approve: edits=off, shell=off")
+
+    let auto_session: blood_vibe.store.Session = blood_vibe.store.Session {
+        id: "session-2",
+        project_id: "",
+        title: "General chat",
+        provider_id: "",
+        model: "",
+        auto_approve_edits: 1i64,
+        auto_approve_shell: 1i64,
+        created_at: 1i64,
+        updated_at: 1i64,
+    }
+    let general: str = build_runtime_header(.None, auto_session)
+    assert general.contains("project: none (General chat)")
+    assert general.contains("auto_approve: edits=on, shell=on")
 }
 
 // ---------------------------------------------------------------------------

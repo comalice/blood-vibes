@@ -1534,6 +1534,12 @@ pub fn render_move_project_modal(session_id: str) -> str needs { sql.Db } fails 
     out.push("<div class=\"modal-card\" role=\"dialog\" aria-modal=\"true\">")
     out.push("<div class=\"modal-header\"><h2 class=\"modal-title\">Move to Project</h2><button type=\"button\" class=\"icon-button\" aria-label=\"Close move project\" onclick=\"${close_modal}\">${close_icon}<span>Close</span></button></div>")
     out.push("<div class=\"modal-body\">")
+    if !session.project_id.is_empty() {
+        out.push("<form class=\"move-out-form\" hx-post=\"/sessions/${safe_id}/move-project\" hx-target=\"#center-stage\" hx-on::after-request=\"${CLOSE_MODAL_ON_SUCCESS}\">")
+        out.push("<input type=\"hidden\" name=\"project_id\" value=\"\">")
+        out.push("<button type=\"submit\" class=\"button button-primary button-full\">Move out of project (to General)</button>")
+        out.push("</form>")
+    }
     out.push("<div class=\"rail-section-title\">Move to existing project</div>")
     out.push("<form hx-post=\"/sessions/${safe_id}/move-project\" hx-target=\"#center-stage\" hx-on::after-request=\"${CLOSE_MODAL_ON_SUCCESS}\">")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-project-select\">Project</label><select class=\"select\" id=\"move-project-select\" name=\"project_id\">")

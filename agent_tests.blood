@@ -277,3 +277,269 @@ test "build_session_messages prepends system and preserves stored turns" {
         assert messages[2].tool_calls[0].name == "read_file"
     }
 }
+
+// ---------------------------------------------------------------------------
+// Batch 1: harness status, writes, projects, skills and memory
+// ---------------------------------------------------------------------------
+
+test "harness_status summarizes the harness without leaking api keys" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_provider(blood_vibe.store.Provider {
+            id: "provider-1",
+            name: "Ollama",
+            base_url: "http://localhost:11434/v1",
+            api_key: "super-secret-key",
+            default_model: "llama3",
+            created_at: 1i64,
+        })?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-status-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project: blood_vibe.store.Project = agent_test_project(tmp.path())
+        let session: blood_vibe.store.Session = agent_test_session(project.id.clone(), 0i64, 0i64)
+        let _ = blood_vibe.store.create_project(project.clone())?
+        let _ = blood_vibe.store.create_skill(blood_vibe.store.Skill {
+            id: "skill-1",
+            scope: "global",
+            scope_id: "",
+            name: "House style",
+            description: "",
+            body: "Prefer small functions",
+            enabled: 1i64,
+            created_at: 1i64,
+            updated_at: 1i64,
+        })?
+
+        let outcome: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session.clone(),
+            agent_test_call("harness_status", "{}"),
+            50i64,
+            "status-1",
+        )
+        let .Completed(text) = outcome else {
+            std.test.fail_msg("expected harness_status to complete")
+            return
+        }
+        assert text.contains("blood-vibe v0.1.0")
+        assert text.contains("Ollama")
+        assert text.contains("http://localhost:11434/v1")
+        assert !text.contains("super-secret-key")
+        assert text.contains("count.projects: 1")
+        assert text.contains("skill.active: House style")
+    }
+}
+
+test "write_file plans, awaits approval, then applies" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-write-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project: blood_vibe.store.Project = agent_test_project(tmp.path())
+        let session: blood_vibe.store.Session = agent_test_session(project.id.clone(), 0i64, 0i64)
+        let _ = blood_vibe.store.create_project(project.clone())?
+        let _ = blood_vibe.store.create_session(session.clone())?
+        let nested_abs: str = tmp.join("nested/dir/new.txt")?
+
+        let pending: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session.clone(),
+            agent_test_call(
+                "write_file",
+                "{\"path\":\"nested/dir/new.txt\",\"content\":\"hello\\nworld\\n\"}",
+            ),
+            60i64,
+            "write-1",
+        )
+        let .AwaitingApproval(approval) = pending else {
+            std.test.fail_msg("expected write_file to await approval")
+            return
+        }
+        assert approval.kind == "write"
+        assert approval.summary == "Write nested/dir/new.txt"
+        assert approval.diff_or_cmd.contains("+hello")
+        let before: bool = std.sys.Fs.exists(nested_abs.clone())?
+        assert !before
+
+        let approved: ToolOutcome = resolve_approval("write-1", true, 61i64)
+        assert approved is .Completed(text) && text.contains("Wrote nested/dir/new.txt")
+        assert std.sys.Fs.read_text(nested_abs)? == "hello\nworld\n"
+    }
+}
+
+test "auto-approved write_file writes immediately and creates parent directories" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-write-auto-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project: blood_vibe.store.Project = agent_test_project(tmp.path())
+        let session: blood_vibe.store.Session = agent_test_session(project.id.clone(), 1i64, 0i64)
+
+        let outcome: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session,
+            agent_test_call("write_file", "{\"path\":\"a/b/c.txt\",\"content\":\"auto\"}"),
+            62i64,
+            "write-auto",
+        )
+        assert outcome is .Completed(text) && text.contains("Wrote a/b/c.txt")
+        assert std.sys.Fs.read_text(tmp.join("a/b/c.txt")?)? == "auto"
+    }
+}
+
+test "project_create, project_list and session_move_project manage membership" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-project-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let general: blood_vibe.store.Session = agent_test_session("", 1i64, 0i64)
+        let _ = blood_vibe.store.create_session(general.clone())?
+        let root: str = tmp.join("made-project")?
+
+        let created: ToolOutcome = dispatch_tool(
+            .None,
+            general.clone(),
+            agent_test_call(
+                "project_create",
+                "{\"name\":\"Made\",\"root_path\":\"${root}\",\"default_shell\":\"sh\",\"create_dir\":true,\"attach_session\":true}",
+            ),
+            70i64,
+            "project-1",
+        )
+        assert created is .Completed(text) && text.contains("Created project Made")
+        assert std.sys.Fs.exists(root.clone())?
+        let projects: Vec<blood_vibe.store.Project> = blood_vibe.store.list_projects()?
+        assert projects.len() == 1u64
+        assert projects[0].name == "Made"
+        let moved: Option<blood_vibe.store.Session> = blood_vibe.store.get_session("session-1")?
+        assert moved is .Some(s) && s.project_id == "project-1"
+
+        let listed: ToolOutcome = dispatch_tool(
+            .None,
+            general.clone(),
+            agent_test_call("project_list", "{}"),
+            71i64,
+            "projects",
+        )
+        assert listed is .Completed(text) && text.contains("Made") && text.contains(root)
+
+        // An empty project id detaches the chat and moves it out to General.
+        let detached: ToolOutcome = dispatch_tool(
+            .None,
+            general.clone(),
+            agent_test_call("session_move_project", "{\"project_id\":\"\"}"),
+            72i64,
+            "move-out",
+        )
+        assert detached is .Completed(text) && text.contains("General")
+        let after: Option<blood_vibe.store.Session> = blood_vibe.store.get_session("session-1")?
+        assert after is .Some(s) && s.project_id == ""
+    }
+}
+
+test "project_create is approval-gated and resolve_approval creates it" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-vibe-project-gate-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let session: blood_vibe.store.Session = agent_test_session("", 0i64, 0i64)
+        let _ = blood_vibe.store.create_session(session.clone())?
+        let root: str = tmp.join("gated")?
+
+        let pending: ToolOutcome = dispatch_tool(
+            .None,
+            session.clone(),
+            agent_test_call(
+                "project_create",
+                "{\"name\":\"Gated\",\"root_path\":\"${root}\",\"create_dir\":true}",
+            ),
+            73i64,
+            "pc-1",
+        )
+        let .AwaitingApproval(approval) = pending else {
+            std.test.fail_msg("expected project_create to await approval")
+            return
+        }
+        assert approval.kind == "project_create"
+        assert blood_vibe.store.get_project("pc-1:project")? is .None
+
+        let approved: ToolOutcome = resolve_approval("pc-1", true, 74i64)
+        assert approved is .Completed(text) && text.contains("Created project Gated")
+        assert blood_vibe.store.get_project("pc-1:project")? is .Some(p) && p.name == "Gated"
+    }
+}
+
+test "skill tools create, list and toggle scoped skills" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let session: blood_vibe.store.Session = agent_test_session("", 0i64, 0i64)
+        let created: ToolOutcome = dispatch_tool(
+            .None,
+            session.clone(),
+            agent_test_call(
+                "skill_create",
+                "{\"scope\":\"global\",\"name\":\"Lint first\",\"description\":\"d\",\"body\":\"run lint\"}",
+            ),
+            80i64,
+            "skill-1",
+        )
+        assert created is .Completed(text) && text.contains("Created skill Lint first")
+
+        let listed: ToolOutcome = dispatch_tool(
+            .None,
+            session.clone(),
+            agent_test_call("skill_list", "{}"),
+            81i64,
+            "skills",
+        )
+        assert listed is .Completed(text) && text.contains("Lint first") && text.contains("enabled")
+
+        let toggled: ToolOutcome = dispatch_tool(
+            .None,
+            session.clone(),
+            agent_test_call("skill_toggle", "{\"id\":\"skill-1\",\"enabled\":false}"),
+            82i64,
+            "toggle",
+        )
+        assert toggled is .Completed(_)
+        let skills: Vec<blood_vibe.store.Skill> = blood_vibe.store.list_skills()?
+        assert skills.len() == 1u64 && skills[0].enabled == 0i64
+    }
+}
+
+test "memory_search and memory_expand surface archived messages" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let project: blood_vibe.store.Project = agent_test_project("/work/alpha")
+        let _ = blood_vibe.store.create_project(project.clone())?
+        let session: blood_vibe.store.Session = agent_test_session(project.id.clone(), 0i64, 0i64)
+        let _ = blood_vibe.store.create_session(session.clone())?
+        let _ = blood_vibe.store.create_message(blood_vibe.store.Message {
+            id: "message-1",
+            session_id: session.id.clone(),
+            role: "user",
+            content: "please review the widget factory",
+            tool_calls_json: "",
+            tool_call_id: "",
+            created_at: 1i64,
+        })?
+
+        let searched: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session.clone(),
+            agent_test_call("memory_search", "{\"query\":\"widget factory\"}"),
+            90i64,
+            "memory-search",
+        )
+        assert searched is .Completed(text) && text.contains("widget factory")
+
+        let expanded: ToolOutcome = dispatch_tool(
+            .Some(project.clone()),
+            session.clone(),
+            agent_test_call("memory_expand", "{\"id\":\"message-1\"}"),
+            91i64,
+            "memory-expand",
+        )
+        assert expanded is .Completed(text) && text.contains("widget factory")
+    }
+}

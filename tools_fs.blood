@@ -124,6 +124,14 @@ priv fn read_text_tool(abs: str) -> str needs { std.sys.Fs } fails { ToolError }
     }
 }
 
+priv fn path_exists(abs: str) -> bool needs { std.sys.Fs } fails { ToolError } {
+    try {
+        std.sys.Fs.exists(abs)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure(kind, path),
+    }
+}
+
 priv fn stat_kind(abs: str) -> std.sys.FileKind needs { std.sys.Fs } fails { ToolError } {
     try {
         std.sys.Fs.stat(abs)?.kind
@@ -638,16 +646,60 @@ pub fn plan_edit_file(project_root: str, rel_path: str, edits: Vec<LineEdit>) ->
 }
 
 // ---------------------------------------------------------------------------
+// write_file planning
+// ---------------------------------------------------------------------------
+
+/// Plans a whole-file write within the jail. The existing content (or the empty
+/// string for a new file) is captured so the approval UI can show a unified
+/// diff; disk is untouched until `apply_edit_plan`.
+pub fn plan_write_file(project_root: str, rel_path: str, content: str) -> EditPlan
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    let abs: str = resolve_jailed_path(project_root, rel_path)?
+    let old_content: str = if path_exists(abs)? {
+        read_text_tool(abs)?
+    } else {
+        "".clone()
+    }
+    let diff: str = unified_diff(rel_path, old_content, content)
+    EditPlan {
+        abs_path: abs
+        rel_path: rel_path.clone()
+        old_content
+        new_content: content.clone()
+        unified_diff: diff
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Applying a plan
 // ---------------------------------------------------------------------------
 
-/// Writes an approved plan atomically (temp file plus rename). The plan's
-/// original content is re-checked first so a concurrent change can never be
-/// silently overwritten.
+/// Writes an approved plan atomically (temp file plus rename), creating any
+/// missing parent directory first. The plan's original content is re-checked so
+/// a concurrent change can never be silently overwritten.
 pub fn apply_edit_plan(plan: EditPlan) needs { std.sys.Fs } fails { ToolError } {
-    let current: str = read_text_tool(plan.abs_path)?
+    let current: str = if path_exists(plan.abs_path)? {
+        read_text_tool(plan.abs_path)?
+    } else {
+        "".clone()
+    }
     if current != plan.old_content {
         fail .InvalidAnchor("file changed since the edit plan was created")
+    }
+    let flavor: std.path.PathFlavor = path_flavor(plan.abs_path)
+    let parent: str = try {
+        std.path.parent_in(flavor, plan.abs_path)?
+    } catch {
+        std.NotFound {} => "".clone(),
+    }
+    if !parent.is_empty() {
+        let _ = try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { kind, path } => fail io_failure(kind, path),
+        }
     }
     let bytes: Vec<u8> = std.bytes.of_str(plan.new_content)
     try {

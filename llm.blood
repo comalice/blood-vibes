@@ -347,7 +347,8 @@ priv fn tool(name: str, description: str, schema_block: str) -> ToolSpec {
 }
 
 /// The coding-tool specifications advertised to the model: filesystem, shell,
-/// memory, jobs, schedules and workflows.
+/// memory, jobs, schedules, workflows, harness status, and project/skill
+/// management.
 pub fn default_tool_specs() -> Vec<ToolSpec> {
     let specs: Vec<ToolSpec> = []
 
@@ -444,9 +445,9 @@ pub fn default_tool_specs() -> Vec<ToolSpec> {
     ))
     specs.push(tool(
         "workflow_launch",
-        "Launch a chart-driven workflow pinned to its source hash.",
+        "Launch a chart-driven workflow by built-in id, workflow name, or .json definition path.",
         """
-        {"type":"object","properties":{"chart":{"type":"string","description":"Chart name or absolute .chart.ts path."},"group":{"type":"string","description":"Project/group label."},"cwd":{"type":"string","description":"Absolute working directory."},"input":{"type":"object","description":"Chart-specific JSON input."}},"required":["chart","group"]}
+        {"type":"object","properties":{"chart":{"type":"string","description":"Workflow id, name, or absolute .json definition path."},"group":{"type":"string","description":"Project/group label."},"cwd":{"type":"string","description":"Absolute working directory."},"input_json":{"type":"string","description":"Initial context as a JSON object string."}},"required":["chart"]}
         """,
     ))
     specs.push(tool(
@@ -461,6 +462,97 @@ pub fn default_tool_specs() -> Vec<ToolSpec> {
         "List workflows, optionally filtered by group or chart kind.",
         """
         {"type":"object","properties":{"group":{"type":"string","description":"Project/group label."},"kind":{"type":"string","description":"Chart id (workflow kind)."}},"required":[]}
+        """,
+    ))
+    specs.push(tool(
+        "workflow_send_event",
+        "Send an approval or rejection event to a paused workflow run.",
+        """
+        {"type":"object","properties":{"id":{"type":"string","description":"Workflow run UUID."},"event":{"type":"string","enum":["approve","reject"],"description":"Event to deliver."}},"required":["id","event"]}
+        """,
+    ))
+    specs.push(tool(
+        "workflow_cancel",
+        "Cancel a workflow run.",
+        """
+        {"type":"object","properties":{"id":{"type":"string","description":"Workflow run UUID."}},"required":["id"]}
+        """,
+    ))
+    specs.push(tool(
+        "list_scheduled",
+        "List active scheduled notifications and wakes.",
+        """
+        {"type":"object","properties":{},"required":[]}
+        """,
+    ))
+    specs.push(tool(
+        "cancel_scheduled",
+        "Deactivate a scheduled notification or wake.",
+        """
+        {"type":"object","properties":{"id":{"type":"string","description":"Schedule id."}},"required":["id"]}
+        """,
+    ))
+    specs.push(tool(
+        "harness_status",
+        "Read-only snapshot of the blood-vibe version, active session and project, configured providers (names and base URLs only), model roles, activity counts, and active skills.",
+        """
+        {"type":"object","properties":{},"required":[]}
+        """,
+    ))
+    specs.push(tool(
+        "write_file",
+        "Create or overwrite a file within the active project (planned as a unified diff, then applied).",
+        """
+        {"type":"object","properties":{"path":{"type":"string","description":"File path relative to the project root."},"content":{"type":"string","description":"Full new file contents."}},"required":["path","content"]}
+        """,
+    ))
+    specs.push(tool(
+        "project_list",
+        "List every registered, non-archived project.",
+        """
+        {"type":"object","properties":{},"required":[]}
+        """,
+    ))
+    specs.push(tool(
+        "project_create",
+        "Create and register a new project, optionally creating its directory and attaching the current chat.",
+        """
+        {"type":"object","properties":{"name":{"type":"string","description":"Project name."},"root_path":{"type":"string","description":"Project root; relative paths default under the configured projects directory."},"default_shell":{"type":"string","description":"Default shell (cmd.exe or sh)."},"create_dir":{"type":"boolean","description":"Create the root directory if it is missing."},"attach_session":{"type":"boolean","description":"Move the current chat into the new project."}},"required":["name","root_path"]}
+        """,
+    ))
+    specs.push(tool(
+        "project_update",
+        "Update a project's name, root path, default shell, or default model.",
+        """
+        {"type":"object","properties":{"project_id":{"type":"string","description":"Project to update."},"name":{"type":"string","description":"New name (empty keeps the current one)."},"root_path":{"type":"string","description":"New root path (empty keeps the current one)."},"default_shell":{"type":"string","description":"New default shell (empty keeps the current one)."},"default_model":{"type":"string","description":"New default model (empty keeps the current one)."}},"required":["project_id"]}
+        """,
+    ))
+    specs.push(tool(
+        "session_move_project",
+        "Attach the current chat to a project, or pass an empty project_id to move it out to General.",
+        """
+        {"type":"object","properties":{"project_id":{"type":"string","description":"Target project id, or empty to move the chat out to General."}},"required":[]}
+        """,
+    ))
+    specs.push(tool(
+        "skill_list",
+        "List global, project, and workflow scoped skills.",
+        """
+        {"type":"object","properties":{},"required":[]}
+        """,
+    ))
+    specs.push(tool(
+        "skill_create",
+        "Create a new scoped skill.",
+        """
+        {"type":"object","properties":{"scope":{"type":"string","enum":["global","project","workflow"],"description":"Skill scope."},"scope_id":{"type":"string","description":"Project or workflow id for non-global scopes."},"name":{"type":"string","description":"Skill name."},"description":{"type":"string","description":"Short description."},"body":{"type":"string","description":"Skill body."}},"required":["scope","name"]}
+        """,
+    ))
+    specs.push(tool(
+        "skill_toggle",
+        "Enable or disable a skill.",
+        """
+        {"type":"object","properties":{"id":{"type":"string","description":"Skill id."},"enabled":{"type":"boolean","description":"Whether the skill is active."}},"required":["id","enabled"]}
         """,
     ))
 
