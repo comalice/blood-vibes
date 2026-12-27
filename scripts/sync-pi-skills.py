@@ -10,6 +10,20 @@ from pathlib import Path
 PI_TOOLS_SKILLS = Path("/home/albert/git/pi-tools/skills")
 
 CURATED_SLUGS = [
+    # Pateto / pstack (Lauren Tan's potato pyramid — vendored in pi-tools)
+    "create-verification-skill",
+    "maintain-verification-skill",
+    "correct",
+    "unslop",
+    "no-comments",
+    "architect",
+    "benchmark-checklist",
+    "principle-prove-it-works",
+    "principle-fix-root-causes",
+    "principle-encode-lessons-in-structure",
+    "principle-minimize-reader-load",
+    "principle-experience-first",
+    # Core pi-tools authoring, docs, engineering & teaching skills
     "writing-for-agents",
     "workflow-authoring",
     "technical-writing",
