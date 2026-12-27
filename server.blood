@@ -199,6 +199,16 @@ priv fn session_stage_oob(session_id: str) -> str needs { sql.Db } fails { sql.E
     "<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"outerHTML\">${stage}</main>"
 }
 
+priv fn alerts_badge_oob() -> str needs { sql.Db } fails { sql.Error } {
+    let unread: i64 = blood_vibe.store.count_unread_alerts()?
+    let class_name: str = if unread > 0i64 {
+        "alerts-badge alert-badge has-unread"
+    } else {
+        "alerts-badge alert-badge"
+    }
+    "<span id=\"alerts-badge\" class=\"${class_name}\" aria-label=\"${unread} unread alerts\" hx-swap-oob=\"outerHTML\">${unread}</span>"
+}
+
 priv fn project_stage_oob(project_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let stage: str = blood_vibe.ui.render_project_stage(project_id)?
     "<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"outerHTML\">${stage}</main>"
@@ -544,10 +554,33 @@ priv fn resolve_approval_route(
     }
     let target: str = req.header("hx-target") ?? ""
     if target == "drawer-content" || session_id.is_empty() {
-        ok_html(blood_vibe.ui.render_alerts_drawer()?)
+        let drawer: str = blood_vibe.ui.render_alerts_drawer()?
+        if target == "drawer-content" && !session_id.is_empty() {
+            let stage: str = blood_vibe.ui.render_session_stage(session_id)?
+            let badge: str = alerts_badge_oob()?
+            ok_html("${drawer}<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">${stage}</main>${badge}")
+        } else {
+            ok_html(drawer)
+        }
     } else {
         session_response(session_id)?
     }
+}
+
+priv fn autotitle_notice_response(session: blood_vibe.store.Session, notice: str, now_ms: i64) -> http.Response
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    record_message(
+        new_id("message-assistant-autotitle", now_ms),
+        session.id.clone(),
+        "assistant",
+        notice,
+        "",
+        "",
+        now_ms,
+    )?
+    session_response_with_rail(session.id.clone(), session.project_id.clone())?
 }
 
 priv fn autotitle_session(session_id: str, now_ms: i64) -> http.Response
@@ -560,7 +593,11 @@ priv fn autotitle_session(session_id: str, now_ms: i64) -> http.Response
     }
     let selection: Option<ModelSelection> = resolve_title_model(session.clone())?
     let .Some(selection) = selection else {
-        return session_response_with_rail(session.id.clone(), session.project_id.clone())?
+        return autotitle_notice_response(
+            session.clone(),
+            "Auto-title was not run because no model is configured. Choose a Session Title model in Settings → Models and try again.",
+            now_ms,
+        )?
     }
 
     let stored_messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session(session.id.clone())?
@@ -584,7 +621,11 @@ priv fn autotitle_session(session_id: str, now_ms: i64) -> http.Response
             [],
         )?
     } catch {
-        _ => return session_response_with_rail(session.id.clone(), session.project_id.clone())?,
+        _ => return autotitle_notice_response(
+            session.clone(),
+            "Auto-title failed. Check the Session Title model settings and try again.",
+            now_ms,
+        )?,
     }
 
     let title: str = response.content.trim().clone()
@@ -741,7 +782,7 @@ priv fn job_drawer(job_id: str) -> http.Response needs { sql.Db, std.sys.Fs } fa
                 "".clone()
             }
             out.push("<div class=\"drawer-section\" id=\"job-drawer\"${refresh}>")
-            out.push("<div class=\"drawer-subheader\"><h3 class=\"drawer-title\">${blood_vibe.escape_html(job.group_name)}</h3><span class=\"badge\">${blood_vibe.escape_html(job.status)}</span></div>")
+            out.push("<div class=\"drawer-subheader\"><h3 class=\"drawer-title\">${blood_vibe.escape_html(job.group_name)}</h3><span class=\"badge\">${blood_vibe.ui.human_status(job.status)}</span></div>")
             out.push("<div class=\"field\"><span class=\"field-label\">Command</span><pre class=\"code-block\">${blood_vibe.escape_html(job.argv_json)}</pre></div>")
             out.push("<div class=\"field\"><span class=\"field-label\">Working directory</span><pre class=\"code-block\">${blood_vibe.escape_html(job.cwd)}</pre></div>")
             let log_content: str = read_job_log(job.log_path.clone())
@@ -870,7 +911,7 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             let form: Map<str, str> = request_form(req)?
             let default_dir: str = form_value(form, "default_projects_dir").trim()
             let _ = blood_vibe.store.set_app_setting("default_projects_dir", default_dir, now_ms)?
-            ok_html(blood_vibe.ui.render_settings_general_modal()?)
+            ok_html(blood_vibe.ui.render_settings_general_modal_with_saved(true)?)
         }
         CREATE_SKILL => {
             let form: Map<str, str> = request_form(req)?
@@ -1039,7 +1080,13 @@ priv fn route(mut req: http.Request, now_ns: i64, now_ms: i64) -> http.Response
             if updated == 0i64 {
                 return http.Response.status(404u16)
             }
-            ok_html(blood_vibe.ui.render_rail_chats_view(project_id, false)?)
+            let rail: str = blood_vibe.ui.render_rail_chats_view(project_id.clone(), false)?
+            let stage_html: str = if project_id.is_empty() {
+                blood_vibe.ui.render_project_stage("")?
+            } else {
+                blood_vibe.ui.render_project_stage(project_id)?
+            }
+            ok_html("${rail}<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">${stage_html}</main>")
         }
         SESSION_UNARCHIVE => {
             let session_id: str = req.param(0u64) ?? ""

@@ -235,6 +235,17 @@ test "status_class maps terminal states to semantic badges" {
     assert status_class("interrupted") == "badge badge-danger"
 }
 
+test "human_status maps persisted states to plain operational language" {
+    assert human_status("awaiting_approval") == "Awaiting approval"
+    assert human_status("running") == "Running"
+    assert human_status("completed") == "Completed"
+    assert human_status("succeeded") == "Succeeded"
+    assert human_status("failed") == "Failed"
+    assert human_status("cancelled") == "Cancelled"
+    assert human_status("pending") == "Pending"
+    assert human_status("interrupted") == "Interrupted"
+}
+
 test "render_tool_call_chips marks failed tool output honestly" {
     let failed_messages: Vec<blood_vibe.store.Message> = []
     let failed: blood_vibe.store.Message = make_message("m-1", "s-1", "tool", "Tool failed: boom")
@@ -351,6 +362,8 @@ test "render_rail_runs lists workflows, runs, jobs, and schedules" {
         assert html.contains("/drawer/workflow/r-1")
         assert html.contains("/drawer/job/j-1")
         assert html.contains("build")
+        assert html.contains(">Running</span>")
+        assert !html.contains(">running</span>")
         assert html.contains("Daily digest")
         assert html.contains("daily")
     }
@@ -420,6 +433,10 @@ test "render_session_stage renders toggles, messages, inline approval, and compo
         assert settings_html.contains("name=\"auto_approve_shell\"")
         assert settings_html.contains("hx-vals='{\"project_id\":\"p-1\"}'")
         assert settings_html.contains("hx-confirm=\"Delete this chat? This cannot be undone.\"")
+        assert settings_html.contains("class=\"modal-card\" role=\"dialog\" aria-modal=\"true\"")
+        assert settings_html.contains("aria-expanded=\"false\"")
+        assert settings_html.contains("hx-on::after-request=\"if(event.detail.successful){document.getElementById('modal-root').innerHTML='';}\"")
+        assert !settings_html.contains("hx-on::after-request=\"document.getElementById('modal-root').innerHTML=''\"")
     }
 }
 
@@ -500,6 +517,8 @@ test "render_session_stage reports a missing session and render_welcome_stage is
 
         let welcome: str = render_welcome_stage()
         assert welcome.contains("Welcome to blood-vibe")
+        assert welcome.contains("coding session scoped to a single project folder")
+        assert !welcome.contains("cwd-jailed")
         assert welcome.contains("hx-post=\"/sessions/new\"")
         assert welcome.contains("hx-get=\"/modals/add-project\"")
         assert welcome.contains("Configure Providers &amp; Models")
@@ -530,6 +549,11 @@ test "render_alerts_drawer lists alerts and app-wide pending approvals" {
         blood_vibe.store.init_schema()?
         assert blood_vibe.store.create_alert(make_alert("a-1", "Job finished", "build done"))? == 1
         assert blood_vibe.store.create_pending_approval(make_pending("pa-1", "s-1"))? == 1
+        let shell: blood_vibe.store.PendingApproval = make_pending("pa-shell", "s-1")
+        shell.kind = "run_shell"
+        shell.summary = "Run the test suite"
+        shell.diff_or_cmd = "make test && make check"
+        assert blood_vibe.store.create_pending_approval(shell)? == 1
 
         let html: str = render_alerts_drawer()?
         assert html.contains("Job finished")
@@ -544,6 +568,10 @@ test "render_alerts_drawer lists alerts and app-wide pending approvals" {
         assert html.contains("classList.remove('drawer-open')")
         assert html.contains("hx-post=\"/approvals/pa-1/approve\"")
         assert html.contains("hx-post=\"/approvals/pa-1/reject\"")
+        assert html.contains("<details class=\"tool-pill\" open>")
+        assert html.contains("<pre class=\"code-block\">make test &amp;&amp; make check</pre>")
+        assert html.contains("hx-post=\"/approvals/pa-shell/approve\" hx-target=\"#drawer-content\">Approve &amp; Run</button>")
+        assert html.contains("hx-post=\"/approvals/pa-1/approve\" hx-target=\"#drawer-content\">Approve</button>")
     }
 }
 
@@ -555,6 +583,8 @@ test "render_workflow_drawer shows only controls valid for the run status" {
         let _ = blood_vibe.runs.workflow_launch("r-1", "p-1", "s-1", def, "{}", "", 1i64)?
 
         let running: str = render_workflow_drawer("r-1")?
+        assert running.contains(">Running</span>")
+        assert !running.contains(">running</span>")
         assert running.contains("wf-stepper")
         assert running.contains("diagnose")
         assert running.contains("drawer-subheader")
@@ -566,6 +596,7 @@ test "render_workflow_drawer shows only controls valid for the run status" {
 
         let _ = blood_vibe.store.set_workflow_run_status("r-1", "awaiting_approval", "approve", 2i64)?
         let approval: str = render_workflow_drawer("r-1")?
+        assert approval.contains(">Awaiting approval</span>")
         assert approval.contains("hx-post=\"/workflows/r-1/step\"")
         assert approval.contains("hx-post=\"/workflows/r-1/approve\"")
         assert approval.contains("hx-post=\"/workflows/r-1/reject\"")
@@ -573,6 +604,7 @@ test "render_workflow_drawer shows only controls valid for the run status" {
 
         let _ = blood_vibe.store.set_workflow_run_status("r-1", "completed", "done", 3i64)?
         let completed: str = render_workflow_drawer("r-1")?
+        assert completed.contains(">Completed</span>")
         assert !completed.contains("hx-post=\"/workflows/r-1/step\"")
         assert !completed.contains("hx-post=\"/workflows/r-1/approve\"")
         assert !completed.contains("hx-post=\"/workflows/r-1/reject\"")
@@ -627,7 +659,8 @@ test "render_settings_modal providers tab masks keys and is divorced from models
         assert html.contains("hx-confirm=\"Delete this provider? This cannot be undone.\"")
         assert html.contains("hx-get=\"/settings/providers/new\"")
         assert html.contains("Add New Provider")
-        assert html.contains("Upstream Presets")
+        assert html.contains("Provider Presets")
+        assert !html.contains("Upstream Presets")
         assert html.contains("hx-get=\"/settings/providers/new?preset=openrouter\"")
 
         let form_html: str = render_provider_form("openrouter")
@@ -700,7 +733,9 @@ test "render_add_project_modal closes and refreshes the projects rail" {
         blood_vibe.store.init_schema()?
         let html: str = render_add_project_modal()?
         assert html.contains("hx-post=\"/projects\"")
-        assert html.contains("hx-on::after-request=\"document.getElementById('modal-root').innerHTML=''\"")
+        assert html.contains("class=\"modal-card\" role=\"dialog\" aria-modal=\"true\"")
+        assert html.contains("hx-on::after-request=\"if(event.detail.successful){document.getElementById('modal-root').innerHTML='';}\"")
+        assert !html.contains("hx-on::after-request=\"document.getElementById('modal-root').innerHTML=''\"")
         assert html.contains("name=\"root_path\" value=\"\"")
         assert html.contains("placeholder=\"cmd.exe (Windows) or sh (Linux)\"")
         assert !html.contains("value=\"cmd.exe\"")
@@ -778,20 +813,27 @@ test "render_settings_general_modal saves a default directory and shows all four
         assert html.contains("hx-get=\"/settings?tab=providers\" hx-target=\"#modal-root\"")
         assert html.contains("hx-get=\"/settings?tab=models\" hx-target=\"#modal-root\"")
         assert html.contains("hx-get=\"/settings?tab=skills\" hx-target=\"#modal-root\"")
+        assert html.contains("role=\"dialog\" aria-modal=\"true\"")
+        assert !html.contains("saved-notice")
+
+        let saved: str = render_settings_general_modal_with_saved(true)?
+        assert saved.contains("<p class=\"saved-notice\">Saved</p>")
     }
 }
 
 test "render_settings_skills_modal lists scoped skills and provides the add form" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
         assert blood_vibe.store.create_skill(make_skill("skill-global", "global", "", "Global Skill", 1i64))? == 1
         assert blood_vibe.store.create_skill(make_skill("skill-project", "project", "p-1", "Project Skill", 0i64))? == 1
         assert blood_vibe.store.create_skill(make_skill("skill-workflow", "workflow", "wf-1", "Workflow Skill", 1i64))? == 1
 
         let html: str = render_settings_skills_modal()?
-        assert html.contains(">global</span>")
-        assert html.contains(">project</span>")
-        assert html.contains(">workflow</span>")
+        assert html.contains(">Global (all projects)</span>")
+        assert html.contains(">Project</span>")
+        assert html.contains(">Workflow</span>")
+        assert html.contains("Project: Alpha")
         assert html.contains("p-1")
         assert html.contains("wf-1")
         assert html.contains("Global Skill")
@@ -804,11 +846,16 @@ test "render_settings_skills_modal lists scoped skills and provides the add form
         assert html.contains("<details>")
         assert html.contains("+ Add Skill")
         assert html.contains("hx-post=\"/skills\" hx-target=\"#modal-root\"")
-        assert html.contains("<option value=\"global\">global</option>")
-        assert html.contains("<option value=\"project\">project</option>")
-        assert html.contains("<option value=\"workflow\">workflow</option>")
-        assert html.contains("name=\"scope_id\"")
+        assert html.contains("<option value=\"global\">Global (all projects)</option>")
+        assert html.contains("<option value=\"project\">Project</option>")
+        assert html.contains("<option value=\"workflow\">Workflow</option>")
+        assert html.contains("onchange=\"bvToggleSkillScope(this)\"")
+        assert html.contains("id=\"skill-project-field\" style=\"display:none\"")
+        assert html.contains("id=\"skill-workflow-field\" style=\"display:none\"")
+        assert html.contains("id=\"skill-workflow-name\" name=\"scope_id\"")
+        assert !html.contains("Scope ID")
         assert html.contains("id=\"skill-project-id\" name=\"project_id\"")
+        assert html.contains("role=\"dialog\" aria-modal=\"true\"")
         assert html.contains("hx-confirm=\"Delete this skill? This cannot be undone.\"")
         assert html.contains("name=\"name\"")
         assert html.contains("name=\"description\"")
@@ -920,7 +967,8 @@ test "render_rail_runs_for binds task and session into launch forms" {
         assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
         let html: str = render_rail_runs_for("p-1", "s-9")?
         assert html.contains("name=\"task\"")
-        assert html.contains("Task for {{input.task}}...")
+        assert html.contains("Describe the task to run...")
+        assert !html.contains("Task for {{input.task}}")
         assert html.contains("name=\"session_id\" value=\"s-9\"")
     }
 }

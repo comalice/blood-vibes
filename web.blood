@@ -189,7 +189,32 @@ pub fn render_shell(
             </aside>
         </div>
         <div id="modal-root"></div>
+        <div id="bv-toast" class="bv-toast" role="status" aria-live="polite"></div>
         <script>
+        function bvShowNotice(msg, isError) {
+            var container = document.getElementById('bv-toast');
+            if (!container) {
+                container = document.createElement('div');
+                container.id = 'bv-toast';
+                container.className = 'bv-toast';
+                container.setAttribute('role', 'status');
+                container.setAttribute('aria-live', 'polite');
+                document.body.appendChild(container);
+            }
+            var notice = document.createElement('div');
+            notice.className = 'bv-toast-notice' + (isError ? ' is-error' : '');
+            var text = document.createElement('span');
+            text.textContent = String(msg);
+            var dismiss = document.createElement('button');
+            dismiss.type = 'button';
+            dismiss.className = 'bv-toast-dismiss';
+            dismiss.setAttribute('aria-label', 'Dismiss notice');
+            dismiss.textContent = '×';
+            dismiss.onclick = function() { notice.remove(); };
+            notice.appendChild(text);
+            notice.appendChild(dismiss);
+            container.appendChild(notice);
+        }
         function bvSyncProjectContext(id) {
             id = id || '';
             var shell = document.getElementById('app-shell');
@@ -294,7 +319,11 @@ pub fn render_shell(
         function bvClosePickers(except) {
             var open = document.querySelectorAll('.model-picker.is-open');
             for (var i = 0; i < open.length; i++) {
-                if (open[i] !== except) open[i].classList.remove('is-open');
+                if (open[i] !== except) {
+                    open[i].classList.remove('is-open');
+                    var trigger = open[i].querySelector('.model-picker-trigger');
+                    if (trigger) trigger.setAttribute('aria-expanded', 'false');
+                }
             }
         }
         function bvTogglePicker(btn) {
@@ -308,6 +337,16 @@ pub fn render_shell(
             } else {
                 picker.classList.remove('is-open');
             }
+            btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+        }
+        function bvToggleSkillScope(select) {
+            var scope = select.value;
+            var projectField = document.getElementById('skill-project-field');
+            var workflowField = document.getElementById('skill-workflow-field');
+            var project = document.getElementById('skill-project-id');
+            if (projectField) projectField.style.display = scope === 'project' ? '' : 'none';
+            if (workflowField) workflowField.style.display = scope === 'workflow' ? '' : 'none';
+            if (project) project.required = scope === 'project';
         }
         function bvFilterPicker(input) {
             var q = (input.value || '').toLowerCase().trim();
@@ -333,6 +372,8 @@ pub fn render_shell(
             for (var i = 0; i < opts.length; i++) opts[i].classList.remove('is-selected');
             opt.classList.add('is-selected');
             picker.classList.remove('is-open');
+            var trigger = picker.querySelector('.model-picker-trigger');
+            if (trigger) trigger.setAttribute('aria-expanded', 'false');
             if (picker.getAttribute('data-autosubmit') === 'true' && picker.closest('form')) {
                 htmx.trigger(picker.closest('form'), 'submit');
             }
@@ -397,8 +438,9 @@ pub fn render_shell(
             var stream = document.getElementById('chat-stream');
             if (stream) stream.scrollTop = stream.scrollHeight;
         });
-        document.body.addEventListener('htmx:responseError', function() {
+        document.body.addEventListener('htmx:responseError', function(e) {
             bvClearThinking();
+            bvShowNotice("Request failed (HTTP " + (e.detail && e.detail.xhr ? e.detail.xhr.status : "error") + "). Please check settings and try again.", true);
         });
         function bvCopyCode(btn) {
             if (!navigator.clipboard || !btn.parentElement) return;
@@ -412,10 +454,12 @@ pub fn render_shell(
         }
         function bvAttachFile(relPath) {
             var input = document.querySelector('.composer-input');
-            if (input) {
-                input.value = (input.value || '') + '@' + relPath + ' ';
-                input.focus();
+            if (!input) {
+                bvShowNotice("Open a chat first to attach @" + relPath, false);
+                return;
             }
+            input.value = (input.value || '') + '@' + relPath + ' ';
+            input.focus();
             var modal = document.getElementById('modal-root');
             if (modal) modal.innerHTML = '';
         }
@@ -444,6 +488,12 @@ pub fn render_shell(
             }
             if (target.id === 'chat-stream') bvScrollChatBottom();
             if (target.id === 'project-context') bvSyncProjectContext(target.getAttribute('data-project-id') || '');
+            if (target.id === 'modal-root' && target.innerHTML.trim()) {
+                var skillScope = target.querySelector('#skill-scope');
+                if (skillScope) bvToggleSkillScope(skillScope);
+                var firstFocus = target.querySelector('input:not([type=hidden]), select, textarea, button');
+                if (firstFocus) firstFocus.focus();
+            }
         });
         </script>
     </body>

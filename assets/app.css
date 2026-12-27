@@ -927,6 +927,21 @@ pre {
   overflow: hidden;
 }
 
+.modal-card > form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+/* An open picker may extend beyond the scroll area without being clipped. */
+.modal-card:has(.model-picker.is-open),
+.modal-card:has(.model-picker.is-open) > form,
+.modal-card:has(.model-picker.is-open) .modal-body {
+  overflow: visible;
+}
+
 .modal-header {
   display: flex;
   align-items: center;
@@ -945,6 +960,7 @@ pre {
 
 .modal-body {
   flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   padding: 16px 18px;
 }
@@ -968,6 +984,61 @@ pre {
   color: var(--success);
   font-size: 12.5px;
   font-weight: 600;
+}
+
+.bv-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(420px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.bv-toast:empty {
+  display: none;
+}
+
+.bv-toast-notice {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-elevated);
+  color: var(--text);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  font-size: 13px;
+  line-height: 1.45;
+  pointer-events: auto;
+}
+
+.bv-toast-notice.is-error {
+  border-color: rgba(255, 165, 173, 0.55);
+  color: var(--danger);
+}
+
+.bv-toast-dismiss {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  margin: -4px -6px -4px 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.bv-toast-dismiss:hover {
+  background: var(--hover);
 }
 
 /* Searchable, Scrollable Model Picker */

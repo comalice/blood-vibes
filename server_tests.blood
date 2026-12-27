@@ -108,6 +108,14 @@ test "GET root renders the full application shell" {
         assert body.contains("htmx:abort")
         assert body.contains("htmx:responseError")
         assert body.contains("Response stopped.")
+        assert body.contains("function bvShowNotice(msg, isError)")
+        assert body.contains("id=\"bv-toast\" class=\"bv-toast\" role=\"status\"")
+        assert body.contains("Request failed (HTTP ")
+        assert body.contains("Open a chat first to attach @")
+        assert body.contains("target.id === 'modal-root' && target.innerHTML.trim()")
+        assert body.contains("input:not([type=hidden]), select, textarea, button")
+        assert body.contains("setAttribute('aria-expanded', willOpen ? 'true' : 'false')")
+        assert body.contains("function bvToggleSkillScope(select)")
     }
 }
 
@@ -588,12 +596,14 @@ test "POST settings general saves the trimmed directory and pre-fills Add Projec
         )
         assert saved.status == 200u16
         assert response_text(saved).contains("name=\"default_projects_dir\" value=\"/work/projects\"")
+        assert response_text(saved).contains("<p class=\"saved-notice\">Saved</p>")
         let setting: Option<str> = blood_vibe.store.get_app_setting("default_projects_dir")?
         assert setting is .Some(value) && value == "/work/projects"
 
         let general_tab: http.Response = http.call(.Get, "/settings?tab=general")
         assert general_tab.status == 200u16
         assert response_text(general_tab).contains("Default Projects Directory")
+        assert !response_text(general_tab).contains("saved-notice")
 
         let add_project: http.Response = http.call(.Get, "/modals/add-project")
         assert add_project.status == 200u16
@@ -797,7 +807,8 @@ test "POST jobs cancel stops the job and removes the auto-refresh controls" {
         )
         let body: str = response_text(response)
         assert response.status == 200u16
-        assert body.contains("cancelled")
+        assert body.contains(">Cancelled</span>")
+        assert !body.contains(">cancelled</span>")
         assert !body.contains("hx-trigger=\"every 2s\"")
         assert !body.contains("Stop job")
         let stored: Option<blood_vibe.store.Job> = blood_vibe.store.get_job("job-1")?
@@ -875,6 +886,16 @@ test "POST approvals approve resumes the agent when the last approval clears" {
             created_at: 1i64,
         }
         let _ = blood_vibe.store.create_pending_approval(approval)?
+        let _ = blood_vibe.store.create_alert(blood_vibe.store.Alert {
+            id: "alert-1",
+            project_id: "project-1",
+            session_id: "session-1",
+            kind: "job",
+            title: "Unread alert",
+            body: "Still unread",
+            is_read: 0i64,
+            created_at: 1i64,
+        })?
         http.ClientStubCtrl.on_post(
             "/v1/chat/completions",
             200,
@@ -884,10 +905,16 @@ test "POST approvals approve resumes the agent when the last approval clears" {
         let response: http.Response = http.call(
             .Post,
             "/approvals/pa-1/approve",
-            "Content-Type: application/x-www-form-urlencoded",
+            "Content-Type: application/x-www-form-urlencoded\r\nHX-Target: drawer-content",
             "",
         )
         assert response.status == 200u16
+        let body: str = response_text(response)
+        assert body.contains("Pending Approvals")
+        assert body.contains("Nothing waiting.")
+        assert body.contains("<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">")
+        assert body.contains("continued after approval")
+        assert body.contains("id=\"alerts-badge\" class=\"alerts-badge alert-badge has-unread\" aria-label=\"1 unread alerts\" hx-swap-oob=\"outerHTML\">1</span>")
         let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session("session-1")?
         let has_continuation: bool = false
         for message in messages {
@@ -898,6 +925,45 @@ test "POST approvals approve resumes the agent when the last approval clears" {
         assert has_continuation
         let pending: Vec<blood_vibe.store.PendingApproval> = blood_vibe.store.list_pending_approvals_by_session("session-1")?
         assert pending.len() == 1u64 && pending[0].status == "approved"
+    }
+}
+
+test "POST approvals reject from the inbox refreshes the drawer, chat, and badge" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "", "General chat"))?
+        let _ = blood_vibe.store.create_pending_approval(blood_vibe.store.PendingApproval {
+            id: "pa-reject",
+            session_id: "session-1",
+            project_id: "",
+            kind: "edit",
+            summary: "Edit note.txt",
+            diff_or_cmd: "--- a/note.txt\n+++ b/note.txt\n-old\n+new\n",
+            payload_json: "{}",
+            status: "pending",
+            created_at: 1i64,
+        })?
+        let response: http.Response = http.call(
+            .Post,
+            "/approvals/pa-reject/reject",
+            "Content-Type: application/x-www-form-urlencoded\r\nHX-Target: drawer-content",
+            "",
+        )
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("Nothing waiting.")
+        assert body.contains("<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">")
+        assert body.contains("id=\"alerts-badge\" class=\"alerts-badge alert-badge\" aria-label=\"0 unread alerts\" hx-swap-oob=\"outerHTML\">0</span>")
+        assert !body.contains("hx-post=\"/approvals/pa-reject/approve\"")
+        let stored: Option<blood_vibe.store.PendingApproval> = blood_vibe.store.get_pending_approval("pa-reject")?
+        assert stored is .Some(approval) && approval.status == "rejected"
     }
 }
 
@@ -968,7 +1034,7 @@ test "POST sessions rename returns a saved modal plus rail and center-stage OOB"
     }
 }
 
-test "POST sessions autotitle appends the rail OOB fragment" {
+test "POST sessions autotitle appends the rail OOB fragment and visible no-model feedback" {
     provide {
         std.sys.MemFs,
         std.sys.Process.Test,
@@ -989,6 +1055,40 @@ test "POST sessions autotitle appends the rail OOB fragment" {
         assert response.status == 200u16
         assert body.contains("id=\"rail-content\" hx-swap-oob=\"innerHTML\"")
         assert body.contains("rail-chat-row is-active")
+        assert body.contains("Auto-title was not run because no model is configured.")
+        let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session("session-1")?
+        assert messages.len() == 1u64
+        assert messages[0].role == "assistant"
+        assert messages[0].content.contains("Choose a Session Title model")
+    }
+}
+
+test "POST sessions autotitle records visible feedback when the LLM fails" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_provider(seed_provider())?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "", "General chat"))?
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 500, "unavailable")
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/autotitle",
+            "Content-Type: application/x-www-form-urlencoded",
+            "",
+        )
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("Auto-title failed. Check the Session Title model settings and try again.")
+        let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session("session-1")?
+        assert messages.len() == 1u64
+        assert messages[0].role == "assistant"
+        assert messages[0].content.contains("Auto-title failed")
     }
 }
 
@@ -1027,6 +1127,47 @@ test "POST sessions delete replaces the rail and the open center stage" {
         assert general_response.status == 200u16
         assert general_body.contains("id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"outerHTML\"")
         assert general_body.contains("NO PROJECT SELECTED")
+    }
+}
+
+test "POST sessions archive replaces the rail and falls back to the project or General overview" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "project-1", "Archive me"))?
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/archive",
+            "Content-Type: application/x-www-form-urlencoded",
+            "project_id=project-1",
+        )
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">")
+        assert body.contains("PROJECT OVERVIEW")
+        assert body.contains("data-stage-project-id=\"project-1\"")
+        let archived: Option<blood_vibe.store.Session> = blood_vibe.store.get_session("session-1")?
+        assert archived is .Some(session) && session.archived == 1i64
+
+        let _ = blood_vibe.store.create_session(seed_session("session-2", "", "General archive"))?
+        let general_response: http.Response = http.call(
+            .Post,
+            "/sessions/session-2/archive",
+            "Content-Type: application/x-www-form-urlencoded",
+            "project_id=",
+        )
+        let general_body: str = response_text(general_response)
+        assert general_response.status == 200u16
+        assert general_body.contains("<main id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"innerHTML\">")
+        assert general_body.contains("NO PROJECT SELECTED")
+        assert general_body.contains("data-stage-project-id=\"\"")
     }
 }
 
