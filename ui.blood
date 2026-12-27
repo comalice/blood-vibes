@@ -263,10 +263,17 @@ priv fn checked_attr(value: i64) -> str {
     }
 }
 
+/// Opens every full-width detail view (file, workflow, job, memory) with one
+/// obvious click back to the chat the user was last reading.
+pub fn detail_stage_bar(kind: str) -> str {
+    let safe_kind: str = blood_vibe.escape_html(kind)
+    "<div class=\"detail-stage-bar\"><button type=\"button\" class=\"button button-small button-primary detail-return-button\" onclick=\"bvReturnToChat()\">← Return to Chat</button><span class=\"detail-stage-kind\">${safe_kind}</span></div>"
+}
+
 /// Renders an accessible inline help button and its contextual explanation.
 pub fn help_tip(explanation: str) -> str {
     let safe: str = blood_vibe.escape_html(explanation)
-    "<span class=\"help-tip\"><button type=\"button\" class=\"help-tip-btn\" aria-label=\"Help: ${safe}\" title=\"${safe}\" aria-expanded=\"false\" onclick=\"bvToggleHelp(this)\">?</button><span class=\"help-tip-pop\" role=\"tooltip\">${safe}</span></span>"
+    "<span class=\"help-tip\"><button type=\"button\" class=\"help-tip-btn\" aria-label=\"Help: ${safe}\" aria-expanded=\"false\" onclick=\"bvToggleHelp(this)\">?</button><span class=\"help-tip-pop\" role=\"tooltip\">${safe}</span></span>"
 }
 
 /// Parses the starting line number for one side of a `@@ -old +new @@` hunk
@@ -776,7 +783,7 @@ pub fn render_rail_files(project_id: str) -> str needs { sql.Db, std.sys.Fs } fa
                     let safe_line_label: str = blood_vibe.escape_html(line_label)
                     let href: str = file_drawer_href(proj.id, path, 1u64)
                     out.push("<li class=\"rail-list-item rail-file-row\" data-file-path=\"${safe_path}\">")
-                    out.push("<button type=\"button\" class=\"button button-ghost button-small monospace rail-file-button\" hx-get=\"${href}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\"><span class=\"rail-file-path\">${safe_path}</span><span class=\"rail-file-lines\">${safe_line_label}</span></button>")
+                    out.push("<button type=\"button\" class=\"button button-ghost button-small monospace rail-file-button\" hx-get=\"${href}\" hx-target=\"#center-stage\"><span class=\"rail-file-path\">${safe_path}</span><span class=\"rail-file-lines\">${safe_line_label}</span></button>")
                     out.push("</li>")
                 }
                 out.push("</ul>")
@@ -853,12 +860,12 @@ pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql
             let safe_wf_name: str = blood_vibe.escape_html(wf.name)
             out.push("<li class=\"rail-list-item\">")
             out.push("<span class=\"rail-label\">${safe_wf_name}</span> ")
-            out.push("<form style=\"display:inline\" hx-post=\"/workflows/launch\" hx-target=\"#drawer-content\">")
+            out.push("<form style=\"display:inline\" hx-post=\"/workflows/launch\" hx-target=\"#center-stage\">")
             out.push("<input type=\"hidden\" name=\"project_id\" value=\"${safe_pid}\">")
             out.push("<input type=\"hidden\" name=\"session_id\" value=\"${safe_session_id}\">")
             out.push("<input type=\"hidden\" name=\"workflow_id\" value=\"${safe_wf_id}\">")
             out.push("<input class=\"input workflow-task-input\" type=\"text\" name=\"task\" placeholder=\"Describe the task to run...\">")
-            out.push("<button type=\"submit\" class=\"button button-small button-primary\" onclick=\"${DRAWER_OPEN}\">${play_icon}<span>Run</span></button>")
+            out.push("<button type=\"submit\" class=\"button button-small button-primary\">${play_icon}<span>Run</span></button>")
             out.push("</form>")
             out.push("</li>")
         }
@@ -880,7 +887,7 @@ pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql
                 "".clone()
             }
             out.push("<li class=\"rail-list-item\">")
-            out.push("<button type=\"button\" class=\"button button-ghost button-small\" hx-get=\"/drawer/workflow/${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">")
+            out.push("<button type=\"button\" class=\"button button-ghost button-small\" hx-get=\"/drawer/workflow/${safe_id}\" hx-target=\"#center-stage\">")
             out.push(badge)
             out.push("<span class=\"rail-label\">${safe_name}</span>")
             out.push("<span class=\"${status_class(r.status)}\">${human_status(r.status)}</span>")
@@ -905,7 +912,7 @@ pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql
                 "".clone()
             }
             out.push("<li class=\"rail-list-item\">")
-            out.push("<button type=\"button\" class=\"button button-ghost button-small\" hx-get=\"/drawer/job/${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">")
+            out.push("<button type=\"button\" class=\"button button-ghost button-small\" hx-get=\"/drawer/job/${safe_id}\" hx-target=\"#center-stage\">")
             out.push(badge)
             out.push("<span class=\"rail-label\">${safe_group}</span>")
             out.push("<span class=\"${status_class(j.status)}\">${human_status(j.status)}</span>")
@@ -976,7 +983,7 @@ pub fn render_rail_memory(project_id: str, query: str, all_projects: bool) -> st
                 let safe_role: str = blood_vibe.escape_html(hit.role)
                 let safe_snippet: str = blood_vibe.escape_html(hit.snippet)
                 out.push("<li class=\"rail-list-item\">")
-                out.push("<button type=\"button\" class=\"button button-ghost\" hx-get=\"/drawer/memory/${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">")
+                out.push("<button type=\"button\" class=\"button button-ghost\" hx-get=\"/drawer/memory/${safe_id}\" hx-target=\"#center-stage\">")
                 out.push("<span class=\"message-meta\">${safe_role} · ${safe_title}</span>")
                 out.push("<span class=\"memory-hit\">${safe_snippet}</span>")
                 out.push("</button>")
@@ -1190,7 +1197,7 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
         "".clone()
     }
     let out: str = ""
-    out.push("<header class=\"top-bar\" data-stage-project-id=\"${safe_project_id}\">")
+    out.push("<header class=\"top-bar\" data-stage-project-id=\"${safe_project_id}\" data-active-session-id=\"${safe_id}\">")
     out.push(mobile_button)
     out.push("<div class=\"breadcrumb\"><span class=\"breadcrumb-icon\">${branch_icon}</span>")
     out.push("<button type=\"button\" class=\"breadcrumb-project project-context-link\" data-project-id=\"${safe_project_id}\" hx-get=\"${overview_route}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\" onclick=\"bvProjectButton(this)\">${safe_project_name}</button>")
@@ -1584,6 +1591,8 @@ pub fn render_file_drawer(project_id: str, rel_path: str, start_line: u64) -> st
     let found: Option<blood_vibe.store.Project> = blood_vibe.store.get_project(project_id)?
     let start: u64 = if start_line == 0u64 { 1u64 } else { start_line }
     let out: str = ""
+    out.push("<div class=\"detail-stage\">")
+    out.push(detail_stage_bar("File"))
     out.push("<div class=\"drawer-section\">")
     match found {
         .None => {
@@ -1616,10 +1625,11 @@ pub fn render_file_drawer(project_id: str, rel_path: str, start_line: u64) -> st
             }
             if !next_content.is_empty() {
                 let next_href: str = file_drawer_href(proj.id, rel_path, start + 200u64)
-                out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"${next_href}\" hx-target=\"#drawer-content\">Load next 200 lines</button>")
+                out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"${next_href}\" hx-target=\"#center-stage\">Load next 200 lines</button>")
             }
         }
     }
+    out.push("</div>")
     out.push("</div>")
     out
 }
@@ -1731,6 +1741,8 @@ pub fn render_workflow_drawer(run_id: str) -> str needs { sql.Db } fails { sql.E
     let found: Option<blood_vibe.store.WorkflowRun> = blood_vibe.store.get_workflow_run(run_id)?
     let flow_icon: str = blood_vibe.icon_sized("flow", 14u64)
     let out: str = ""
+    out.push("<div class=\"detail-stage\">")
+    out.push(detail_stage_bar("Workflow"))
     out.push("<div class=\"drawer-section\">")
     match found {
         .None => {
@@ -1773,16 +1785,17 @@ pub fn render_workflow_drawer(run_id: str) -> str needs { sql.Db } fails { sql.E
             out.push("<div class=\"field\"><span class=\"field-label\">Context</span><pre class=\"code-block\">${safe_context}</pre></div>")
             if active {
                 out.push("<div class=\"card-actions\">")
-                out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/workflows/${safe_id}/step\" hx-target=\"#drawer-content\">Step</button>${help_tip("Multi-stage automated routines (Diagnose -> Approve -> Implement -> Review). Step advances the workflow by one stage.")}")
+                out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/workflows/${safe_id}/step\" hx-target=\"#center-stage\">Step</button>${help_tip("Multi-stage automated routines (Diagnose -> Approve -> Implement -> Review). Step advances the workflow by one stage.")}")
                 if awaiting_approval {
-                    out.push("<button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/workflows/${safe_id}/approve\" hx-target=\"#drawer-content\">Approve</button>")
-                    out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/workflows/${safe_id}/reject\" hx-target=\"#drawer-content\">Reject</button>")
+                    out.push("<button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/workflows/${safe_id}/approve\" hx-target=\"#center-stage\">Approve</button>")
+                    out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/workflows/${safe_id}/reject\" hx-target=\"#center-stage\">Reject</button>")
                 }
-                out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/workflows/${safe_id}/cancel\" hx-target=\"#drawer-content\">Cancel</button>")
+                out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/workflows/${safe_id}/cancel\" hx-target=\"#center-stage\">Cancel</button>")
                 out.push("</div>")
             }
         }
     }
+    out.push("</div>")
     out.push("</div>")
     out
 }
@@ -1794,6 +1807,8 @@ pub fn render_memory_drawer(message_id: str, offset: u64) -> str needs { sql.Db 
         _ => .None,
     }
     let out: str = ""
+    out.push("<div class=\"detail-stage\">")
+    out.push(detail_stage_bar("Memory"))
     out.push("<div class=\"drawer-section\">")
     match expansion {
         .None => {
@@ -1814,10 +1829,11 @@ pub fn render_memory_drawer(message_id: str, offset: u64) -> str needs { sql.Db 
                 out.push("<pre class=\"code-block memory-hit\">${blood_vibe.escape_html(exp.replies_text)}</pre>")
             }
             if exp.next_offset >= 0i64 {
-                out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/memory/${safe_id}?offset=${exp.next_offset}\" hx-target=\"#drawer-content\">Next page</button>")
+                out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/memory/${safe_id}?offset=${exp.next_offset}\" hx-target=\"#center-stage\">Next page</button>")
             }
         }
     }
+    out.push("</div>")
     out.push("</div>")
     out
 }

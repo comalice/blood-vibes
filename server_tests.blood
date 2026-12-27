@@ -787,8 +787,12 @@ test "GET drawer job reads the real log contents and offers Stop job" {
         assert body.contains("line two")
         assert body.contains("make test")
         assert body.contains("hx-trigger=\"every 2s\"")
-        assert body.contains("hx-post=\"/jobs/job-1/cancel\"")
+        assert body.contains("hx-target=\"#center-stage\"")
+        assert body.contains("hx-post=\"/jobs/job-1/cancel\" hx-target=\"#center-stage\"")
         assert body.contains("Stop job")
+        assert body.contains("detail-stage-bar")
+        assert body.contains("onclick=\"bvReturnToChat()\"")
+        assert !body.contains("#drawer-content")
         assert body.contains("drawer-subheader")
         assert !body.contains("drawer-header")
     }
@@ -847,6 +851,7 @@ test "POST workflows launch binds the task and session into the run context" {
         assert runs[0].session_id == "session-1"
         assert runs[0].context_json.contains("input.task")
         assert runs[0].context_json.contains("Fix the bug")
+        assert response_text(launch).contains("detail-stage-bar")
 
         let drawer: http.Response = http.call(.Get, "/workflows?project_id=project-1&session_id=session-1")
         let drawer_body: str = response_text(drawer)
@@ -996,6 +1001,8 @@ test "GET drawer file honors encoded paths and the start query" {
         assert first.status == 200u16
         assert response_text(first).contains("path=dir%2Fnote.txt&start=201")
         assert response_text(first).contains("Load next 200 lines")
+        assert response_text(first).contains("detail-stage-bar")
+        assert !response_text(first).contains("#drawer-content")
 
         let next: http.Response = http.call(.Get, "/drawer/file?project_id=project-1&path=dir%2Fnote.txt&start=201")
         let body: str = response_text(next)

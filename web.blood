@@ -160,21 +160,22 @@ pub fn render_shell(
                 <footer class="rail-footer">
                     <div class="workspace-status-row">
                         <span class="eyebrow workspace-status"><span class="workspace-status-dot"></span>WORKSPACE</span>
-                        <button id="theme-toggle" type="button" class="icon-button theme-toggle" title="Light Mode" aria-label="Light Mode" onclick="bvToggleTheme()">${sun_icon}<span class="button-label" id="theme-toggle-label">Light Mode</span></button>
                     </div>
-                    <div class="rail-footer-actions">
+                    <div class="rail-footer-grid">
                         <button type="button" class="rail-footer-button" aria-label="Workspace alerts" hx-get="/alerts" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
                             ${bell_icon}<span class="alerts-text">Alerts</span><span id="alerts-badge" class="${alert_class}" aria-label="${unread_alerts} unread alerts">${unread_alerts}</span>
                         </button>
                         <button type="button" class="rail-footer-button" aria-label="All workspace runs" hx-get="/workflows" hx-target="#drawer-content" onclick="document.getElementById('app-shell').classList.add('drawer-open')">
                             ${runs_icon}<span class="alerts-text">All Runs</span>
                         </button>
-                        <button type="button" class="icon-button" title="Workspace settings" aria-label="Workspace settings" hx-get="/settings" hx-target="#modal-root">${settings_icon}<span class="button-label">Settings</span></button>
+                        <button id="theme-toggle" type="button" class="rail-footer-button theme-toggle" title="Light Mode" aria-label="Light Mode" onclick="bvToggleTheme()">${sun_icon}<span class="button-label" id="theme-toggle-label">Light Mode</span></button>
+                        <button type="button" class="rail-footer-button" title="Workspace settings" aria-label="Workspace settings" hx-get="/settings" hx-target="#modal-root">${settings_icon}<span class="button-label">Settings</span></button>
                     </div>
                 </footer>
             </aside>
 
             <button type="button" class="mobile-rail-scrim" aria-label="Dismiss sidebar" onclick="document.getElementById('app-shell').classList.remove('mobile-rail-open')"></button>
+            <div id="rail-resizer" class="rail-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" title="Drag to resize sidebar (double-click to reset)"><span class="rail-resizer-grip" aria-hidden="true">‹ ›</span></div>
             <main id="center-stage" class="center-stage">${center_html}</main>
 
             <button type="button" class="drawer-scrim" aria-label="Close contextual drawer" onclick="document.getElementById('app-shell').classList.remove('drawer-open')"></button>
@@ -305,6 +306,62 @@ pub fn render_shell(
             if (window.innerWidth < 768) shell.classList.toggle('mobile-rail-open');
             else shell.classList.toggle('rail-collapsed');
             bvSyncRailToggle();
+        }
+        function bvApplyRailWidth(width) {
+            var shell = document.getElementById('app-shell');
+            if (!shell) return;
+            var clamped = Math.max(220, Math.min(480, width));
+            shell.style.setProperty('--rail-width', clamped + 'px');
+            try { localStorage.setItem('blood-vibe-rail-width', String(clamped)); } catch (e) {}
+        }
+        function bvInitRailResizer() {
+            var shell = document.getElementById('app-shell');
+            var handle = document.getElementById('rail-resizer');
+            if (!shell || !handle) return;
+            var dragging = false;
+            var startX = 0;
+            var startWidth = 280;
+            handle.addEventListener('mousedown', function(e) {
+                dragging = true;
+                startX = e.clientX;
+                startWidth = parseInt(getComputedStyle(shell).getPropertyValue('--rail-width'), 10) || 280;
+                handle.classList.add('is-dragging');
+                document.body.style.cursor = 'col-resize';
+                e.preventDefault();
+            });
+            document.addEventListener('mousemove', function(e) {
+                if (!dragging) return;
+                bvApplyRailWidth(startWidth + (e.clientX - startX));
+            });
+            document.addEventListener('mouseup', function() {
+                if (!dragging) return;
+                dragging = false;
+                handle.classList.remove('is-dragging');
+                document.body.style.cursor = '';
+            });
+            handle.addEventListener('dblclick', function() { bvApplyRailWidth(280); });
+            var saved = 0;
+            try { saved = parseInt(localStorage.getItem('blood-vibe-rail-width'), 10) || 0; } catch (e) {}
+            if (saved) bvApplyRailWidth(saved);
+        }
+        window.bvLastSessionId = '';
+        function bvCaptureActiveSession() {
+            var stage = document.getElementById('center-stage');
+            if (!stage) return;
+            var marker = stage.querySelector('[data-active-session-id]');
+            if (!marker) return;
+            var sid = marker.getAttribute('data-active-session-id') || '';
+            if (sid) window.bvLastSessionId = sid;
+        }
+        function bvReturnToChat() {
+            if (window.bvLastSessionId) {
+                htmx.ajax('GET', '/sessions/' + encodeURIComponent(window.bvLastSessionId), '#center-stage');
+                return;
+            }
+            var shell = document.getElementById('app-shell');
+            var pid = shell ? (shell.getAttribute('data-project-id') || '') : '';
+            var path = pid ? '/projects/' + encodeURIComponent(pid) : '/projects/general';
+            htmx.ajax('GET', path, '#center-stage');
         }
         function bvToggleTheme() {
             var shell = document.getElementById('app-shell');
@@ -557,13 +614,14 @@ pub fn render_shell(
             var empty = scope.querySelector('.attach-empty');
             if (empty) empty.style.display = shown === 0 ? '' : 'none';
         }
-        document.addEventListener('DOMContentLoaded', function() { bvInitTheme(); bvScrollChatBottom(); });
+        document.addEventListener('DOMContentLoaded', function() { bvInitTheme(); bvInitRailResizer(); bvCaptureActiveSession(); bvScrollChatBottom(); });
         document.body.addEventListener('htmx:afterSwap', function(e) {
             if (!e.detail || !e.detail.target) return;
             var target = e.detail.target;
             if (target.id === 'center-stage') {
                 var context = target.querySelector('[data-stage-project-id]');
                 if (context) bvSyncProjectContext(context.getAttribute('data-stage-project-id') || '');
+                bvCaptureActiveSession();
                 bvScrollChatBottom();
             }
             if (target.id === 'chat-stream') bvScrollChatBottom();

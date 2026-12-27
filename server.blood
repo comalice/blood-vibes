@@ -771,13 +771,15 @@ priv fn read_job_log(log_path: str) -> str needs { std.sys.Fs } {
 priv fn job_drawer(job_id: str) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let found: Option<blood_vibe.store.Job> = blood_vibe.store.get_job(job_id)?
     let out: str = ""
+    out.push("<div class=\"detail-stage\">")
+    out.push(blood_vibe.ui.detail_stage_bar("Job"))
     match found {
         .None => out.push("<div class=\"drawer-section\"><p class=\"empty-state\">Job not found.</p></div>"),
         .Some(job) => {
             let safe_id: str = blood_vibe.escape_html(job.id)
             let running: bool = job.status == "running"
             let refresh: str = if running {
-                " hx-get=\"/drawer/job/${safe_id}\" hx-trigger=\"every 2s\" hx-swap=\"outerHTML\""
+                " hx-get=\"/drawer/job/${safe_id}\" hx-trigger=\"every 2s\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\""
             } else {
                 "".clone()
             }
@@ -790,11 +792,12 @@ priv fn job_drawer(job_id: str) -> http.Response needs { sql.Db, std.sys.Fs } fa
             out.push("<div class=\"field\"><span class=\"field-label\">Log</span><pre class=\"code-block\">${blood_vibe.escape_html(display_log)}</pre></div>")
             out.push("<p class=\"muted\">Exit code: ${job.exit_code}</p>")
             if running {
-                out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/jobs/${safe_id}/cancel\" hx-target=\"#drawer-content\">Stop job</button>")
+                out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/jobs/${safe_id}/cancel\" hx-target=\"#center-stage\">Stop job</button>")
             }
             out.push("</div>")
         }
     }
+    out.push("</div>")
     ok_html(out)
 }
 

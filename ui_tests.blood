@@ -197,10 +197,10 @@ test "render_markdown_html supports heading levels and keeps code markers litera
 }
 
 test "help_tip renders the accessible inline tooltip and escapes its explanation" {
-    assert help_tip("Why?") == "<span class=\"help-tip\"><button type=\"button\" class=\"help-tip-btn\" aria-label=\"Help: Why?\" title=\"Why?\" aria-expanded=\"false\" onclick=\"bvToggleHelp(this)\">?</button><span class=\"help-tip-pop\" role=\"tooltip\">Why?</span></span>"
+    assert help_tip("Why?") == "<span class=\"help-tip\"><button type=\"button\" class=\"help-tip-btn\" aria-label=\"Help: Why?\" aria-expanded=\"false\" onclick=\"bvToggleHelp(this)\">?</button><span class=\"help-tip-pop\" role=\"tooltip\">Why?</span></span>"
     let html: str = help_tip("Use <project> & \"skills\"")
     assert html.contains("aria-label=\"Help: Use &lt;project&gt; &amp; &quot;skills&quot;\"")
-    assert html.contains("title=\"Use &lt;project&gt; &amp; &quot;skills&quot;\"")
+    assert !html.contains("title=")
     assert html.contains("role=\"tooltip\">Use &lt;project&gt; &amp; &quot;skills&quot;</span>")
     assert !html.contains("Use <project>")
 }
@@ -299,7 +299,7 @@ test "render_rail_chats shows the project pill, title, model, and a center-stage
     }
 }
 
-test "render_rail_files lists clickable files and opens the drawer" {
+test "render_rail_files lists clickable files that open full-width in the main window" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         std.sys.Fs.make_dir_all("/proj/src")?
         std.sys.write_text("/proj/src/main.blood", "a\nb\n")?
@@ -312,7 +312,9 @@ test "render_rail_files lists clickable files and opens the drawer" {
         assert html.contains("2 lines")
         assert html.contains("oninput=\"bvFilterList(this)\"")
         assert html.contains("data-file-path=\"src/main.blood\"")
-        assert html.contains("drawer-open")
+        assert html.contains("hx-target=\"#center-stage\"")
+        assert !html.contains("#drawer-content")
+        assert !html.contains("drawer-open")
 
         let general: str = render_rail_files("")?
         assert general.contains("General chats have no project folder. Select a project above to browse files.")
@@ -371,8 +373,9 @@ test "render_rail_runs lists workflows, runs, jobs, and schedules" {
         let html: str = render_rail_runs("p-1")?
         assert html.contains("Diagnose")
         assert html.contains("hx-post=\"/workflows/launch\"")
-        assert html.contains("hx-target=\"#drawer-content\"")
-        assert html.contains("onclick=\"${DRAWER_OPEN}\"")
+        assert html.contains("hx-target=\"#center-stage\"")
+        assert !html.contains("#drawer-content")
+        assert !html.contains("onclick=\"${DRAWER_OPEN}\"")
         assert html.contains("Run")
         assert html.contains("/drawer/workflow/r-1")
         assert html.contains("/drawer/job/j-1")
@@ -401,6 +404,8 @@ test "render_rail_memory renders the search form and hit cards" {
         assert hits.contains("class=\"memory-hit\"")
         assert !hits.contains("class=\"message-content\"")
         assert hits.contains("/drawer/memory/m-1")
+        assert hits.contains("hx-target=\"#center-stage\"")
+        assert !hits.contains("#drawer-content")
 
         let none: str = render_rail_memory("p-1", "zzzznomatch", false)?
         assert none.contains("No matches.")
@@ -440,6 +445,7 @@ test "render_session_stage renders toggles, messages, inline approval, and compo
 
         let html: str = render_session_stage("s-1")?
         assert !html.contains("id=\"center-stage\"")
+        assert html.contains("data-active-session-id=\"s-1\"")
         assert html.contains("breadcrumb")
         assert html.contains("Alpha")
         assert html.contains("<span>Model: gpt-4o</span>")
@@ -599,6 +605,9 @@ test "render_file_drawer shows escaped file contents in a pre block" {
         assert html.contains("<pre class=\"code-block\">")
         assert html.contains("&lt;b&gt;hi&lt;/b&gt;")
         assert !html.contains("<b>hi</b>")
+        assert html.contains("detail-stage-bar")
+        assert html.contains("onclick=\"bvReturnToChat()\"")
+        assert html.contains(">← Return to Chat</button>")
     }
 }
 
@@ -643,6 +652,10 @@ test "render_workflow_drawer shows only controls valid for the run status" {
         let running: str = render_workflow_drawer("r-1")?
         assert running.contains(">Running</span>")
         assert !running.contains(">running</span>")
+        assert running.contains("detail-stage-bar")
+        assert running.contains("onclick=\"bvReturnToChat()\"")
+        assert running.contains("hx-post=\"/workflows/r-1/step\" hx-target=\"#center-stage\"")
+        assert !running.contains("#drawer-content")
         assert running.contains("wf-stepper")
         assert running.contains("diagnose")
         assert running.contains("drawer-subheader")
@@ -693,8 +706,11 @@ test "render_memory_drawer renders text, replies, and a next-page button" {
         assert html.contains("code-block memory-hit")
         assert html.contains("drawer-subheader")
         assert !html.contains("drawer-header")
+        assert html.contains("detail-stage-bar")
+        assert html.contains("onclick=\"bvReturnToChat()\"")
         assert html.contains("hx-get=\"/sessions/s-1\" hx-target=\"#center-stage\">Open session</button>")
         assert html.contains("/drawer/memory/m-1?offset=")
+        assert html.contains("hx-target=\"#center-stage\">Next page</button>")
 
         let missing: str = render_memory_drawer("nope", 0u64)
         assert missing.contains("Memory entry not found.")
@@ -1078,6 +1094,8 @@ test "render_file_drawer loads independent 200-line windows" {
         assert !first.contains("line 201\n")
         assert first.contains("path=dir%2Fnote.txt&start=201")
         assert first.contains("Load next 200 lines")
+        assert first.contains("hx-target=\"#center-stage\"")
+        assert !first.contains("#drawer-content")
 
         let second: str = render_file_drawer("p-1", "dir/note.txt", 201u64)?
         assert second.contains("line 201\n")
