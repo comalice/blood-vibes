@@ -935,12 +935,7 @@ pre {
   overflow: hidden;
 }
 
-/* An open picker may extend beyond the scroll area without being clipped. */
-.modal-card:has(.model-picker.is-open),
-.modal-card:has(.model-picker.is-open) > form,
-.modal-card:has(.model-picker.is-open) .modal-body {
-  overflow: visible;
-}
+/* Picker menus inside modals use fixed viewport anchoring (Win7 Firefox 115 safe; no :has()). */
 
 .modal-header {
   display: flex;

@@ -332,6 +332,22 @@ pub fn render_shell(
             bvClosePickers(picker);
             if (willOpen) {
                 picker.classList.add('is-open');
+                var menu = picker.querySelector('.model-picker-menu');
+                if (menu) {
+                    var rect = btn.getBoundingClientRect();
+                    var spaceBelow = window.innerHeight - rect.bottom - 12;
+                    menu.style.position = 'fixed';
+                    menu.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 250) - 8)) + 'px';
+                    menu.style.width = Math.max(rect.width, 250) + 'px';
+                    menu.style.right = 'auto';
+                    if (spaceBelow < 220 && rect.top > 240) {
+                        menu.style.top = 'auto';
+                        menu.style.bottom = (window.innerHeight - rect.top + 4) + 'px';
+                    } else {
+                        menu.style.bottom = 'auto';
+                        menu.style.top = (rect.bottom + 4) + 'px';
+                    }
+                }
                 var search = picker.querySelector('.model-picker-search');
                 if (search) { search.value = ''; bvFilterPicker(search); search.focus(); }
             } else {
@@ -442,6 +458,10 @@ pub fn render_shell(
             bvClearThinking();
             bvShowNotice("Request failed (HTTP " + (e.detail && e.detail.xhr ? e.detail.xhr.status : "error") + "). Please check settings and try again.", true);
         });
+        document.body.addEventListener('htmx:sendError', function() {
+            bvClearThinking();
+            bvShowNotice("Unable to reach blood-vibe server. Check that the service is running and try again.", true);
+        });
         function bvCopyCode(btn) {
             if (!navigator.clipboard || !btn.parentElement) return;
             var code = btn.parentElement.querySelector('pre code');
@@ -491,7 +511,7 @@ pub fn render_shell(
             if (target.id === 'modal-root' && target.innerHTML.trim()) {
                 var skillScope = target.querySelector('#skill-scope');
                 if (skillScope) bvToggleSkillScope(skillScope);
-                var firstFocus = target.querySelector('input:not([type=hidden]), select, textarea, button');
+                var firstFocus = target.querySelector('.modal-body input:not([type=hidden]), .modal-body select, .modal-body textarea') || target.querySelector('input:not([type=hidden]), select, textarea, button');
                 if (firstFocus) firstFocus.focus();
             }
         });
