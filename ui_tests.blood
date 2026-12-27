@@ -1,0 +1,390 @@
+/// Slice 4A tests: the urlencoded parser and every HTMX workspace fragment
+/// renderer, driven against an in-memory SQLite store (and MemFs for files).
+namespace blood_vibe.ui;
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+priv fn make_project(id: str, name: str, root: str) -> blood_vibe.store.Project {
+    blood_vibe.store.Project {
+        id: id.clone(),
+        name: name.clone(),
+        root_path: root.clone(),
+        default_shell: "sh",
+        default_provider_id: "",
+        default_model: "",
+        created_at: 1i64,
+        last_opened_at: 0i64,
+        archived: 0i64,
+    }
+}
+
+priv fn make_session(id: str, project_id: str, title: str, model: str) -> blood_vibe.store.Session {
+    blood_vibe.store.Session {
+        id: id.clone(),
+        project_id: project_id.clone(),
+        title: title.clone(),
+        provider_id: "",
+        model: model.clone(),
+        auto_approve_edits: 0i64,
+        auto_approve_shell: 1i64,
+        created_at: 1i64,
+        updated_at: 1i64,
+    }
+}
+
+priv fn make_message(id: str, session_id: str, role: str, content: str) -> blood_vibe.store.Message {
+    blood_vibe.store.Message {
+        id: id.clone(),
+        session_id: session_id.clone(),
+        role: role.clone(),
+        content: content.clone(),
+        tool_calls_json: "",
+        tool_call_id: "",
+        created_at: 1i64,
+    }
+}
+
+priv fn make_provider(id: str, name: str, api_key: str) -> blood_vibe.store.Provider {
+    blood_vibe.store.Provider {
+        id: id.clone(),
+        name: name.clone(),
+        base_url: "https://openrouter.ai/api/v1",
+        api_key: api_key.clone(),
+        default_model: "openai/gpt-4o-mini",
+        created_at: 1i64,
+    }
+}
+
+priv fn make_alert(id: str, title: str, body: str) -> blood_vibe.store.Alert {
+    blood_vibe.store.Alert {
+        id: id.clone(),
+        project_id: "p-1",
+        session_id: "s-1",
+        kind: "job",
+        title: title.clone(),
+        body: body.clone(),
+        is_read: 0i64,
+        created_at: 1i64,
+    }
+}
+
+priv fn make_pending(id: str, session_id: str) -> blood_vibe.store.PendingApproval {
+    blood_vibe.store.PendingApproval {
+        id: id.clone(),
+        session_id: session_id.clone(),
+        project_id: "p-1",
+        kind: "edit",
+        summary: "Edit src/main.blood",
+        diff_or_cmd: "--- a/src/main.blood\n+++ b/src/main.blood\n-old\n+new\n",
+        payload_json: "{}",
+        status: "pending",
+        created_at: 1i64,
+    }
+}
+
+priv fn make_job(id: str) -> blood_vibe.store.Job {
+    blood_vibe.store.Job {
+        id: id.clone(),
+        project_id: "p-1",
+        session_id: "s-1",
+        group_name: "build",
+        argv_json: "[]",
+        cwd: "/proj",
+        status: "running",
+        exit_code: 0i64,
+        log_path: "",
+        wake_prompt: "",
+        created_at: 1i64,
+        finished_at: 0i64,
+    }
+}
+
+priv fn make_schedule(id: str, title: str) -> blood_vibe.store.Schedule {
+    blood_vibe.store.Schedule {
+        id: id.clone(),
+        kind: "notification",
+        project_id: "p-1",
+        session_id: "",
+        schedule_spec: "daily",
+        next_run_ms: 1000i64,
+        title: title.clone(),
+        payload: "",
+        model_override: "",
+        active: 1i64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Form parser
+// ---------------------------------------------------------------------------
+
+test "url_decode handles plus signs, percent escapes, and invalid input" {
+    assert url_decode("a=hello+world&b=%2Ffoo%2Fbar") == "a=hello world&b=/foo/bar"
+    assert url_decode("caf%C3%A9") == "café"
+    assert url_decode("100%25") == "100%"
+    assert url_decode("a+b") == "a b"
+    assert url_decode("bad%2") == "bad%2"
+    assert url_decode("") == ""
+}
+
+test "parse_form_body decodes pairs and parse_query_params strips the leading question mark" {
+    let form: Map<str, str> = parse_form_body("a=hello+world&b=%2Ffoo%2Fbar")
+    assert form.get("a")? == "hello world"
+    assert form.get("b")? == "/foo/bar"
+    assert form.len() == 2u64
+
+    let flag: Map<str, str> = parse_form_body("flag")
+    assert flag.get("flag")? == ""
+
+    let query: Map<str, str> = parse_query_params("?x=1&y=two+words")
+    assert query.get("x")? == "1"
+    assert query.get("y")? == "two words"
+    assert parse_query_params("x=1").get("x")? == "1"
+}
+
+// ---------------------------------------------------------------------------
+// Left rail fragments
+// ---------------------------------------------------------------------------
+
+test "render_rail_projects lists projects with counts, quick actions, and add button" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
+
+        let html: str = render_rail_projects()?
+        assert html.contains("Alpha")
+        assert html.contains("/work/alpha")
+        assert html.contains("/rail/chats?project_id=p-1")
+        assert html.contains("/rail/files?project_id=p-1")
+        assert html.contains("hx-post=\"/sessions/new\"")
+        assert html.contains("hx-get=\"/modals/add-project\"")
+    }
+}
+
+test "render_rail_projects shows an empty state with no projects" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let html: str = render_rail_projects()?
+        assert html.contains("No projects yet.")
+        assert html.contains("hx-get=\"/modals/add-project\"")
+    }
+}
+
+test "render_rail_chats shows the project pill, title, model, and a center-stage load" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
+        assert blood_vibe.store.create_session(make_session("s-1", "p-1", "Hello world", "gpt-4o"))? == 1
+        assert blood_vibe.store.create_session(make_session("s-2", "", "General chat", "llama3"))? == 1
+
+        let all: str = render_rail_chats("")?
+        assert all.contains("Hello world")
+        assert all.contains("gpt-4o")
+        assert all.contains("General chat")
+        assert all.contains("hx-get=\"/sessions/s-1\"")
+        assert all.contains("hx-target=\"#center-stage\"")
+        assert all.contains("hx-post=\"/sessions/new\"")
+
+        let filtered: str = render_rail_chats("p-1")?
+        assert filtered.contains("Hello world")
+        assert !filtered.contains("General chat")
+    }
+}
+
+test "render_rail_files lists clickable files and opens the drawer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.write_text("/proj/src/main.blood", "a\nb\n")?
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/proj"))? == 1
+
+        let html: str = render_rail_files("p-1")?
+        assert html.contains("src/main.blood")
+        assert html.contains("/drawer/file?project_id=p-1&path=src/main.blood")
+        assert html.contains("drawer-open")
+    }
+}
+
+test "render_rail_runs lists workflows, runs, jobs, and schedules" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
+        let def: str = blood_vibe.runs.builtin_preset_json()
+        let _ = blood_vibe.runs.workflow_launch("r-1", "p-1", "s-1", def, "{}", "", 1i64)?
+        assert blood_vibe.store.create_job(make_job("j-1"))? == 1
+        assert blood_vibe.store.create_schedule(make_schedule("sch-1", "Daily digest"))? == 1
+
+        let html: str = render_rail_runs("p-1")?
+        assert html.contains("Diagnose")
+        assert html.contains("hx-post=\"/workflows/launch\"")
+        assert html.contains("▶ Run")
+        assert html.contains("/drawer/workflow/r-1")
+        assert html.contains("/drawer/job/j-1")
+        assert html.contains("build")
+        assert html.contains("Daily digest")
+        assert html.contains("daily")
+    }
+}
+
+test "render_rail_memory renders the search form and hit cards" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_session(make_session("s-1", "p-1", "Alpha chat", "gpt"))? == 1
+        assert blood_vibe.store.create_message(make_message("m-1", "s-1", "user", "alpha beta gamma"))? == 1
+
+        let empty: str = render_rail_memory("p-1", "", false)?
+        assert empty.contains("hx-get=\"/rail/memory\"")
+        assert empty.contains("All Projects")
+
+        let hits: str = render_rail_memory("p-1", "alpha", false)?
+        assert hits.contains("alpha beta gamma")
+        assert hits.contains("/drawer/memory/m-1")
+
+        let none: str = render_rail_memory("p-1", "zzzznomatch", false)?
+        assert none.contains("No matches.")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Center stage
+// ---------------------------------------------------------------------------
+
+test "render_session_stage renders toggles, messages, inline approval, and composer" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
+        assert blood_vibe.store.create_provider(make_provider("prov-1", "OpenRouter", "sk-secret-value"))? == 1
+        assert blood_vibe.store.create_session(make_session("s-1", "p-1", "Hello world", "gpt-4o"))? == 1
+        assert blood_vibe.store.create_message(make_message("m-1", "s-1", "user", "hi there"))? == 1
+        assert blood_vibe.store.create_message(make_message("m-2", "s-1", "tool", "ran shell"))? == 1
+        assert blood_vibe.store.create_pending_approval(make_pending("pa-1", "s-1"))? == 1
+
+        let html: str = render_session_stage("s-1")?
+        assert html.contains("id=\"center-stage\"")
+        assert html.contains("Alpha")
+        assert html.contains("hi there")
+        assert html.contains("tool-pill")
+        assert html.contains("hx-post=\"/sessions/s-1/toggles\"")
+        assert html.contains("name=\"auto_approve_edits\"")
+        assert html.contains("name=\"auto_approve_shell\"")
+        assert html.contains("diff-card")
+        assert html.contains("Edit src/main.blood")
+        assert html.contains("hx-post=\"/approvals/pa-1/approve\"")
+        assert html.contains("hx-post=\"/approvals/pa-1/reject\"")
+        assert html.contains("hx-post=\"/sessions/s-1/chat\"")
+        assert html.contains("hx-target=\"#center-stage\"")
+    }
+}
+
+test "render_session_stage reports a missing session and render_welcome_stage is clean" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let missing: str = render_session_stage("nope")?
+        assert missing.contains("Session not found.")
+
+        let welcome: str = render_welcome_stage()
+        assert welcome.contains("Welcome to blood-vibe")
+        assert welcome.contains("hx-post=\"/sessions/new\"")
+        assert welcome.contains("hx-get=\"/modals/add-project\"")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawers and modals
+// ---------------------------------------------------------------------------
+
+test "render_file_drawer shows escaped file contents in a pre block" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/note.txt", "<b>hi</b>\n")?
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/proj"))? == 1
+
+        let html: str = render_file_drawer("p-1", "note.txt")?
+        assert html.contains("<pre class=\"code-block\">")
+        assert html.contains("&lt;b&gt;hi&lt;/b&gt;")
+        assert !html.contains("<b>hi</b>")
+    }
+}
+
+test "render_alerts_drawer lists alerts and app-wide pending approvals" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_alert(make_alert("a-1", "Job finished", "build done"))? == 1
+        assert blood_vibe.store.create_pending_approval(make_pending("pa-1", "s-1"))? == 1
+
+        let html: str = render_alerts_drawer()?
+        assert html.contains("Job finished")
+        assert html.contains("build done")
+        assert html.contains("hx-post=\"/alerts/read-all\"")
+        assert html.contains("hx-post=\"/approvals/pa-1/approve\"")
+        assert html.contains("hx-post=\"/approvals/pa-1/reject\"")
+    }
+}
+
+test "render_workflow_drawer shows the stepper, context, and controls" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
+        let def: str = blood_vibe.runs.builtin_preset_json()
+        let _ = blood_vibe.runs.workflow_launch("r-1", "p-1", "s-1", def, "{}", "", 1i64)?
+
+        let html: str = render_workflow_drawer("r-1")?
+        assert html.contains("wf-stepper")
+        assert html.contains("diagnose")
+        assert html.contains("hx-post=\"/workflows/r-1/step\"")
+        assert html.contains("hx-post=\"/workflows/r-1/approve\"")
+        assert html.contains("hx-post=\"/workflows/r-1/reject\"")
+        assert html.contains("hx-post=\"/workflows/r-1/cancel\"")
+
+        let missing: str = render_workflow_drawer("nope")?
+        assert missing.contains("Workflow run not found.")
+    }
+}
+
+test "render_memory_drawer renders text, replies, and a next-page button" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_session(make_session("s-1", "p-1", "Alpha", "gpt"))? == 1
+        let long_content: str = ""
+        let i: u64 = 0
+        while i < 200u64 {
+            long_content.push("0123456789")
+            i += 1
+        }
+        assert blood_vibe.store.create_message(make_message("m-1", "s-1", "user", long_content))? == 1
+        assert blood_vibe.store.create_message(make_message("m-2", "s-1", "assistant", "first reply"))? == 1
+
+        let html: str = render_memory_drawer("m-1", 0u64)
+        assert html.contains("0123456789")
+        assert html.contains("first reply")
+        assert html.contains("/drawer/memory/m-1?offset=")
+
+        let missing: str = render_memory_drawer("nope", 0u64)
+        assert missing.contains("Memory entry not found.")
+    }
+}
+
+test "render_settings_modal masks provider keys and offers an add form" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_provider(make_provider("prov-1", "OpenRouter", "sk-1234567890"))? == 1
+
+        let html: str = render_settings_modal()?
+        assert html.contains("OpenRouter")
+        assert html.contains("sk-1…")
+        assert !html.contains("sk-1234567890")
+        assert html.contains("hx-post=\"/providers\"")
+        assert html.contains("name=\"api_key\"")
+    }
+}
+
+test "render_add_project_modal offers the project form with a default shell" {
+    let html: str = render_add_project_modal()
+    assert html.contains("hx-post=\"/projects\"")
+    assert html.contains("name=\"root_path\"")
+    assert html.contains("value=\"cmd.exe\"")
+    assert html.contains("name=\"default_model\"")
+}

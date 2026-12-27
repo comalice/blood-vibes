@@ -1,0 +1,834 @@
+/// Slice 4A: HTMX workspace fragments and the urlencoded form parser.
+///
+/// Every renderer returns a trusted HTML fragment assembled only from
+/// `blood_vibe.escape_html`-escaped user text. Routes are plain strings that the
+/// Slice 4B HTTP layer maps onto these functions; the fragment classes match
+/// `assets/app.css` exactly.
+namespace blood_vibe.ui;
+
+// ---------------------------------------------------------------------------
+// Form and query parsing
+// ---------------------------------------------------------------------------
+
+priv fn hex_digit(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 {
+        (c - 48u8).to_i64()
+    } else if c >= 65u8 && c <= 70u8 {
+        (c - 55u8).to_i64()
+    } else if c >= 97u8 && c <= 102u8 {
+        (c - 87u8).to_i64()
+    } else {
+        -1i64
+    }
+}
+
+/// Decodes one `application/x-www-form-urlencoded` component: `+` becomes a
+/// space and `%XX` becomes its byte. Invalid escapes are left verbatim, and the
+/// decoded bytes are interpreted as UTF-8 with replacement for bad sequences.
+pub fn url_decode(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i += 1
+        } else if b == 37u8 && i + 2u64 < n {
+            let hi: i64 = hex_digit(s.byte(i + 1u64))
+            let lo: i64 = hex_digit(s.byte(i + 2u64))
+            if hi >= 0i64 && lo >= 0i64 {
+                out.push_byte((hi * 16i64 + lo).to_u8())
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Splits `s` on the first `sep`, returning `(before, after)`. A missing
+/// separator yields the whole string and an empty tail.
+priv fn split_once(s: str, sep: str) -> (str, str) {
+    try {
+        let at: u64 = s.find(sep)?
+        (s[0..at].clone(), s[at + sep.len()..s.len()].clone())
+    } catch {
+        _ => (s.clone(), ""),
+    }
+}
+
+/// Parses an `application/x-www-form-urlencoded` body into a map. A pair with no
+/// `=` maps its decoded name to the empty string.
+pub fn parse_form_body(body: str) -> Map<str, str> {
+    let params: Map<str, str> = Map.new()
+    for pair in body.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let (raw_key, raw_value) = split_once(pair, "=")
+        params.insert(url_decode(raw_key), url_decode(raw_value))
+    }
+    params
+}
+
+/// Parses a URL query string, stripping a single leading `?`.
+pub fn parse_query_params(query: str) -> Map<str, str> {
+    let trimmed: str = if query.starts_with("?") {
+        query[1..query.len()].clone()
+    } else {
+        query.clone()
+    }
+    parse_form_body(trimmed)
+}
+
+// ---------------------------------------------------------------------------
+// Shared HTML helpers
+// ---------------------------------------------------------------------------
+
+priv fn status_class(status: str) -> str {
+    if status == "succeeded" || status == "completed" {
+        "badge badge-success"
+    } else if status == "running" {
+        "badge badge-info"
+    } else if status == "awaiting_approval" {
+        "badge badge-warning"
+    } else if status == "failed" || status == "cancelled" || status == "interrupted" {
+        "badge badge-danger"
+    } else {
+        "badge"
+    }
+}
+
+priv fn checked_attr(value: i64) -> str {
+    if value != 0i64 {
+        "checked".clone()
+    } else {
+        "".clone()
+    }
+}
+
+/// Renders a unified diff body as colour-coded `.diff-line` spans.
+priv fn render_diff_body(diff: str) -> str {
+    let out: str = ""
+    for line in diff.lines() {
+        let safe: str = blood_vibe.escape_html(line)
+        if line.starts_with("+") {
+            out.push("<span class=\"diff-line diff-add\">${safe}</span>")
+        } else if line.starts_with("-") {
+            out.push("<span class=\"diff-line diff-del\">${safe}</span>")
+        } else {
+            out.push("<span class=\"diff-line diff-context\">${safe}</span>")
+        }
+    }
+    out
+}
+
+/// Masks a provider API key: empty stays empty, short keys are fully hidden, and
+/// longer keys keep only their first four characters.
+priv fn mask_api_key(key: str) -> str {
+    if key.is_empty() {
+        "(none)".clone()
+    } else if key.len() <= 4u64 {
+        "••••".clone()
+    } else {
+        let prefix: str = key[0..4].clone()
+        "${prefix}…"
+    }
+}
+
+/// Opens the contextual right drawer when a fragment link is clicked.
+priv const DRAWER_OPEN: str = "document.getElementById('app-shell').classList.add('drawer-open')"
+
+// ---------------------------------------------------------------------------
+// Left rail: Projects
+// ---------------------------------------------------------------------------
+
+pub fn render_rail_projects() -> str needs { sql.Db } fails { sql.Error } {
+    let projects: Vec<blood_vibe.store.Project> = blood_vibe.store.list_archived_projects(0i64)?
+    let out: str = ""
+    out.push("<div class=\"rail-section\">")
+    out.push("<div class=\"rail-section-title\">Projects</div>")
+    out.push("<button type=\"button\" class=\"button button-secondary\" hx-get=\"/modals/add-project\" hx-target=\"#modal-root\">+ Add Project</button>")
+    if projects.is_empty() {
+        out.push("<p class=\"empty-state\">No projects yet.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for p in projects {
+            let (active_jobs, pending) = blood_vibe.store.project_active_counts(p.id)?
+            let safe_id: str = blood_vibe.escape_html(p.id)
+            let safe_name: str = blood_vibe.escape_html(p.name)
+            let safe_root: str = blood_vibe.escape_html(p.root_path)
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<span class=\"project-pill\">${safe_name}</span> ")
+            out.push("<span class=\"muted monospace\">${safe_root}</span>")
+            if active_jobs > 0i64 {
+                out.push(" <span class=\"badge badge-info\">${active_jobs} active</span>")
+            }
+            if pending > 0i64 {
+                out.push(" <span class=\"badge badge-warning\">${pending} pending</span>")
+            }
+            out.push("<span class=\"card-actions\">")
+            out.push("<button type=\"button\" class=\"button button-small\" hx-get=\"/rail/chats?project_id=${safe_id}\" hx-target=\"#rail-content\" hx-swap=\"innerHTML\">Chats</button>")
+            out.push("<button type=\"button\" class=\"button button-small\" hx-get=\"/rail/files?project_id=${safe_id}\" hx-target=\"#rail-content\" hx-swap=\"innerHTML\">Files</button>")
+            out.push("<button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/sessions/new\" hx-vals=\"{\"project_id\":\"${safe_id}\"}\" hx-target=\"#center-stage\">+ New Chat</button>")
+            out.push("</span>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+    out.push("</div>")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Left rail: Chats
+// ---------------------------------------------------------------------------
+
+pub fn render_rail_chats(project_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let sessions: Vec<blood_vibe.store.Session> = if project_id.is_empty() {
+        blood_vibe.store.list_sessions()?
+    } else {
+        blood_vibe.store.list_sessions_by_project(project_id)?
+    }
+    let out: str = ""
+    out.push("<div class=\"rail-section\">")
+    out.push("<div class=\"rail-section-title\">Chats</div>")
+    out.push("<button type=\"button\" class=\"button button-primary\" hx-post=\"/sessions/new\" hx-target=\"#center-stage\">+ New Chat</button>")
+    if sessions.is_empty() {
+        out.push("<p class=\"empty-state\">No chats yet.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for s in sessions {
+            let found: Option<blood_vibe.store.Project> = blood_vibe.store.get_project(s.project_id)?
+            let project_name: str = match found {
+                .Some(p) => blood_vibe.escape_html(p.name),
+                .None => "General".clone(),
+            }
+            let safe_id: str = blood_vibe.escape_html(s.id)
+            let safe_title: str = blood_vibe.escape_html(s.title)
+            let safe_model: str = blood_vibe.escape_html(s.model)
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<button type=\"button\" class=\"button button-ghost\" hx-get=\"/sessions/${safe_id}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">")
+            out.push("<span class=\"project-pill\">${project_name}</span>")
+            out.push("<span class=\"rail-label\">${safe_title}</span>")
+            out.push("<span class=\"tool-pill-meta\">${safe_model}</span>")
+            out.push("</button>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+    out.push("</div>")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Left rail: Files
+// ---------------------------------------------------------------------------
+
+pub fn render_rail_files(project_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let project: Option<blood_vibe.store.Project> = if project_id.is_empty() {
+        let projects: Vec<blood_vibe.store.Project> = blood_vibe.store.list_archived_projects(0i64)?
+        if projects.is_empty() {
+            .None
+        } else {
+            .Some(projects[0].clone())
+        }
+    } else {
+        blood_vibe.store.get_project(project_id)?
+    }
+    let out: str = ""
+    out.push("<div class=\"rail-section\">")
+    out.push("<div class=\"rail-section-title\">Files</div>")
+    match project {
+        .None => {
+            out.push("<p class=\"empty-state\">No project selected.</p>")
+        }
+        .Some(proj) => {
+            let safe_id: str = blood_vibe.escape_html(proj.id)
+            out.push("<div class=\"muted monospace\">${blood_vibe.escape_html(proj.root_path)}</div>")
+            let listing: str = try {
+                blood_vibe.tools_fs.list_files(proj.root_path, [], true)?
+            } catch {
+                _ => "".clone(),
+            }
+            if listing.is_empty() {
+                out.push("<p class=\"empty-state\">No files found.</p>")
+            } else {
+                out.push("<ul class=\"rail-list\">")
+                for line in listing.lines() {
+                    if line.is_empty() {
+                        continue
+                    }
+                    if line.ends_with("/") {
+                        out.push("<li class=\"rail-list-item muted monospace\">${blood_vibe.escape_html(line)}</li>")
+                    } else {
+                        let (path, _lines) = split_once(line, "\t")
+                        let safe_path: str = blood_vibe.escape_html(path)
+                        out.push("<li class=\"rail-list-item\">")
+                        out.push("<button type=\"button\" class=\"button button-ghost button-small monospace\" hx-get=\"/drawer/file?project_id=${safe_id}&path=${safe_path}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">${safe_path}</button>")
+                        out.push("</li>")
+                    }
+                }
+                out.push("</ul>")
+            }
+        }
+    }
+    out.push("</div>")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Left rail: Runs
+// ---------------------------------------------------------------------------
+
+pub fn render_rail_runs(project_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let project: Option<blood_vibe.store.Project> = if project_id.is_empty() {
+        let projects: Vec<blood_vibe.store.Project> = blood_vibe.store.list_archived_projects(0i64)?
+        if projects.is_empty() {
+            .None
+        } else {
+            .Some(projects[0].clone())
+        }
+    } else {
+        blood_vibe.store.get_project(project_id)?
+    }
+    let root: str = match project {
+        .Some(p) => p.root_path.clone(),
+        .None => "".clone(),
+    }
+    let effective_id: str = match project {
+        .Some(p) => p.id.clone(),
+        .None => "".clone(),
+    }
+    let safe_pid: str = blood_vibe.escape_html(effective_id)
+    let workflows: Vec<blood_vibe.runs.WorkflowDef> = blood_vibe.runs.load_workflows(root, "")
+    let runs_list: Vec<blood_vibe.store.WorkflowRun> = if effective_id.is_empty() {
+        blood_vibe.store.list_workflow_runs()?
+    } else {
+        blood_vibe.store.list_workflow_runs_by_project(effective_id)?
+    }
+    let jobs: Vec<blood_vibe.store.Job> = if effective_id.is_empty() {
+        blood_vibe.store.list_jobs()?
+    } else {
+        blood_vibe.store.list_jobs_by_project(effective_id)?
+    }
+    let schedules: Vec<blood_vibe.store.Schedule> = if effective_id.is_empty() {
+        blood_vibe.store.list_schedules()?
+    } else {
+        blood_vibe.store.list_schedules_by_project(effective_id)?
+    }
+
+    let out: str = ""
+    out.push("<div class=\"rail-section\">")
+    out.push("<div class=\"rail-section-title\">Workflows</div>")
+    if workflows.is_empty() {
+        out.push("<p class=\"empty-state\">No workflows.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for wf in workflows {
+            let safe_wf_id: str = blood_vibe.escape_html(wf.id)
+            let safe_wf_name: str = blood_vibe.escape_html(wf.name)
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<span class=\"rail-label\">${safe_wf_name}</span> ")
+            out.push("<form style=\"display:inline\" hx-post=\"/workflows/launch\" hx-target=\"#center-stage\">")
+            out.push("<input type=\"hidden\" name=\"project_id\" value=\"${safe_pid}\">")
+            out.push("<input type=\"hidden\" name=\"workflow_id\" value=\"${safe_wf_id}\">")
+            out.push("<button type=\"submit\" class=\"button button-small button-primary\">▶ Run</button>")
+            out.push("</form>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+
+    out.push("<div class=\"rail-section-title\">Active Runs</div>")
+    if runs_list.is_empty() {
+        out.push("<p class=\"empty-state\">No workflow runs.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for r in runs_list {
+            let safe_id: str = blood_vibe.escape_html(r.id)
+            let safe_name: str = blood_vibe.escape_html(r.workflow_name)
+            let safe_state: str = blood_vibe.escape_html(r.current_state)
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<button type=\"button\" class=\"button button-ghost button-small\" hx-get=\"/drawer/workflow/${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">")
+            out.push("<span class=\"rail-label\">${safe_name}</span>")
+            out.push("<span class=\"${status_class(r.status)}\">${blood_vibe.escape_html(r.status)}</span>")
+            out.push("<span class=\"tool-pill-meta\">${safe_state}</span>")
+            out.push("</button>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+
+    out.push("<div class=\"rail-section-title\">Jobs</div>")
+    if jobs.is_empty() {
+        out.push("<p class=\"empty-state\">No jobs.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for j in jobs {
+            let safe_id: str = blood_vibe.escape_html(j.id)
+            let safe_group: str = blood_vibe.escape_html(j.group_name)
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<button type=\"button\" class=\"button button-ghost button-small\" hx-get=\"/drawer/job/${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">")
+            out.push("<span class=\"rail-label\">${safe_group}</span>")
+            out.push("<span class=\"${status_class(j.status)}\">${blood_vibe.escape_html(j.status)}</span>")
+            out.push("</button>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+
+    out.push("<div class=\"rail-section-title\">Schedules</div>")
+    if schedules.is_empty() {
+        out.push("<p class=\"empty-state\">No schedules.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for s in schedules {
+            let safe_title: str = blood_vibe.escape_html(s.title)
+            let safe_spec: str = blood_vibe.escape_html(s.schedule_spec)
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<span class=\"rail-label\">${safe_title}</span> ")
+            out.push("<span class=\"tool-pill-meta\">${safe_spec}</span>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+    out.push("</div>")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Left rail: Memory
+// ---------------------------------------------------------------------------
+
+pub fn render_rail_memory(project_id: str, query: str, all_projects: bool) -> str needs { sql.Db } fails { sql.Error } {
+    let safe_pid: str = blood_vibe.escape_html(project_id)
+    let safe_query: str = blood_vibe.escape_html(query)
+    let all_checked: str = if all_projects { "checked".clone() } else { "".clone() }
+    let out: str = ""
+    out.push("<div class=\"rail-section\">")
+    out.push("<div class=\"rail-section-title\">Memory</div>")
+    out.push("<form class=\"rail-search\" hx-get=\"/rail/memory\" hx-target=\"#rail-content\" hx-swap=\"innerHTML\">")
+    out.push("<input type=\"hidden\" name=\"project_id\" value=\"${safe_pid}\">")
+    out.push("<input class=\"input\" type=\"search\" name=\"query\" value=\"${safe_query}\" placeholder=\"Search memory...\">")
+    out.push("<label class=\"toggle\"><input type=\"checkbox\" name=\"all_projects\" value=\"1\" ${all_checked}> All Projects</label>")
+    out.push("<button type=\"submit\" class=\"button button-secondary\">Search</button>")
+    out.push("</form>")
+
+    if query.is_empty() {
+        out.push("<p class=\"empty-state\">Type a query to search session history.</p>")
+    } else {
+        let hits: Vec<blood_vibe.memory.MemoryHit> = try {
+            blood_vibe.memory.memory_search(query, project_id, all_projects, "", 0u64)?
+        } catch {
+            _ => [],
+        }
+        if hits.is_empty() {
+            out.push("<p class=\"empty-state\">No matches.</p>")
+        } else {
+            out.push("<ul class=\"rail-list\">")
+            for hit in hits {
+                let safe_id: str = blood_vibe.escape_html(hit.message_id)
+                let safe_title: str = blood_vibe.escape_html(hit.session_title)
+                let safe_role: str = blood_vibe.escape_html(hit.role)
+                let safe_snippet: str = blood_vibe.escape_html(hit.snippet)
+                out.push("<li class=\"rail-list-item\">")
+                out.push("<button type=\"button\" class=\"button button-ghost\" hx-get=\"/drawer/memory/${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">")
+                out.push("<span class=\"message-meta\">${safe_role} · ${safe_title}</span>")
+                out.push("<span class=\"message-content\">${safe_snippet}</span>")
+                out.push("</button>")
+                out.push("</li>")
+            }
+            out.push("</ul>")
+        }
+    }
+    out.push("</div>")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Center stage: session and welcome
+// ---------------------------------------------------------------------------
+
+pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let found: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id)?
+    let session: blood_vibe.store.Session = match found {
+        .Some(s) => s.clone(),
+        .None => {
+            let out: str = "<section id=\"center-stage\" class=\"center-stage\"><p class=\"empty-state\">Session not found.</p></section>"
+            return out
+        }
+    }
+
+    let found_project: Option<blood_vibe.store.Project> = blood_vibe.store.get_project(session.project_id)?
+    let project_name: str = match found_project {
+        .Some(p) => blood_vibe.escape_html(p.name),
+        .None => "General".clone(),
+    }
+    let safe_id: str = blood_vibe.escape_html(session.id)
+    let safe_title: str = blood_vibe.escape_html(session.title)
+    let safe_model: str = blood_vibe.escape_html(session.model)
+    let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
+    let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session(session.id)?
+    let approvals: Vec<blood_vibe.store.PendingApproval> = blood_vibe.store.list_pending_approvals_by_session(session.id)?
+    let active_runs: Vec<blood_vibe.store.WorkflowRun> = blood_vibe.store.list_workflow_runs_by_session(session.id)?
+
+    let out: str = ""
+    out.push("<section id=\"center-stage\" class=\"center-stage\">")
+    out.push("<header class=\"top-bar\">")
+    out.push("<div class=\"session-context\">")
+    out.push("<span class=\"badge project-pill\">${project_name}</span>")
+    out.push("<span class=\"topbar-title\">${safe_title}</span>")
+    out.push("</div>")
+    out.push("<div class=\"top-bar-actions\">")
+    out.push("<select class=\"select\" name=\"provider_id\" hx-post=\"/sessions/${safe_id}/toggles\" hx-target=\"#center-stage\">")
+    for prov in providers {
+        let safe_pid: str = blood_vibe.escape_html(prov.id)
+        let safe_pname: str = blood_vibe.escape_html(prov.name)
+        let selected: str = if prov.id == session.provider_id { "selected".clone() } else { "".clone() }
+        out.push("<option value=\"${safe_pid}\" ${selected}>${safe_pname}</option>")
+    }
+    out.push("</select>")
+    out.push("<select class=\"select\" name=\"model\" hx-post=\"/sessions/${safe_id}/toggles\" hx-target=\"#center-stage\">")
+    out.push("<option value=\"${safe_model}\" selected>${safe_model}</option>")
+    for prov in providers {
+        let safe_default: str = blood_vibe.escape_html(prov.default_model)
+        if !prov.default_model.is_empty() && prov.default_model != session.model {
+            out.push("<option value=\"${safe_default}\">${safe_default}</option>")
+        }
+    }
+    out.push("</select>")
+    out.push("<label class=\"toggle\"><input type=\"checkbox\" name=\"auto_approve_edits\" ${checked_attr(session.auto_approve_edits)} hx-post=\"/sessions/${safe_id}/toggles\" hx-target=\"#center-stage\"> Auto-approve edits</label>")
+    out.push("<label class=\"toggle\"><input type=\"checkbox\" name=\"auto_approve_shell\" ${checked_attr(session.auto_approve_shell)} hx-post=\"/sessions/${safe_id}/toggles\" hx-target=\"#center-stage\"> Auto-approve shell</label>")
+    out.push("</div>")
+    out.push("</header>")
+
+    out.push("<section id=\"chat-stream\" class=\"chat-stream\" aria-label=\"Chat stream\" aria-live=\"polite\">")
+    out.push("<div class=\"chat-stream-inner\">")
+    if messages.is_empty() {
+        out.push("<p class=\"empty-state\">No messages yet. Say hello.</p>")
+    } else {
+        for msg in messages {
+            let safe_role: str = blood_vibe.escape_html(msg.role)
+            let safe_content: str = blood_vibe.escape_html(msg.content)
+            if msg.role == "tool" {
+                out.push("<div class=\"message message-tool\"><span class=\"tool-pill is-complete\"><span class=\"tool-pill-name\">${safe_role}</span><span class=\"tool-pill-meta\">${safe_content}</span></span></div>")
+            } else if msg.role == "user" {
+                out.push("<div class=\"message message-user\"><div class=\"message-meta\">User</div><div class=\"message-content\">${safe_content}</div></div>")
+            } else {
+                out.push("<div class=\"message message-assistant\"><div class=\"message-meta\">${safe_role}</div><div class=\"message-content\">${safe_content}</div></div>")
+            }
+        }
+    }
+
+    for pa in approvals {
+        if pa.status != "pending" {
+            continue
+        }
+        let safe_pa_id: str = blood_vibe.escape_html(pa.id)
+        let safe_summary: str = blood_vibe.escape_html(pa.summary)
+        let safe_kind: str = blood_vibe.escape_html(pa.kind)
+        out.push("<div class=\"diff-card\">")
+        out.push("<div class=\"diff-card-header\">")
+        out.push("<span class=\"diff-card-title\">${safe_summary}</span>")
+        out.push("<span class=\"badge badge-warning\">${safe_kind}</span>")
+        out.push("</div>")
+        out.push("<div class=\"diff-card-body\">${render_diff_body(pa.diff_or_cmd)}</div>")
+        out.push("<div class=\"diff-card-footer\">")
+        out.push("<span class=\"muted\">Pending approval</span>")
+        out.push("<span class=\"card-actions\">")
+        out.push("<button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/approvals/${safe_pa_id}/approve\" hx-target=\"#center-stage\">Approve</button>")
+        out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/approvals/${safe_pa_id}/reject\" hx-target=\"#center-stage\">Reject</button>")
+        out.push("</span>")
+        out.push("</div>")
+        out.push("</div>")
+    }
+
+    for run in active_runs {
+        if run.status != "running" && run.status != "awaiting_approval" {
+            continue
+        }
+        let safe_run_id: str = blood_vibe.escape_html(run.id)
+        let safe_wf_name: str = blood_vibe.escape_html(run.workflow_name)
+        let safe_state: str = blood_vibe.escape_html(run.current_state)
+        out.push("<div class=\"wf-stepper\" hx-get=\"/drawer/workflow/${safe_run_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">")
+        out.push("<div class=\"wf-step is-active\">")
+        out.push("<span class=\"wf-step-icon\">▶</span>")
+        out.push("<span class=\"wf-step-copy\"><span class=\"wf-step-title\">${safe_wf_name}</span><span class=\"wf-step-detail\">${safe_state} · ${blood_vibe.escape_html(run.status)}</span></span>")
+        out.push("</div>")
+        out.push("</div>")
+    }
+    out.push("</div>")
+    out.push("</section>")
+
+    out.push("<form class=\"composer\" hx-post=\"/sessions/${safe_id}/chat\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">")
+    out.push("<div class=\"composer-inner\">")
+    out.push("<div class=\"composer-box\">")
+    out.push("<textarea class=\"composer-input\" name=\"prompt\" aria-label=\"Message\" placeholder=\"Ask, attach @file, or run /workflow &lt;name&gt;\"></textarea>")
+    out.push("<div class=\"composer-toolbar\">")
+    out.push("<span class=\"composer-hint\">@file to attach · /workflow to run</span>")
+    out.push("<div class=\"composer-actions\">")
+    out.push("<button type=\"button\" class=\"button button-ghost\" hx-get=\"/files/attach?project_id=${safe_id}\" hx-target=\"#modal-root\">@ Attach</button>")
+    out.push("<button type=\"button\" class=\"button button-danger\" hx-post=\"/sessions/${safe_id}/stop\">Stop</button>")
+    out.push("<button type=\"submit\" class=\"button button-primary\">Send</button>")
+    out.push("</div>")
+    out.push("</div>")
+    out.push("</div>")
+    out.push("</div>")
+    out.push("</form>")
+    out.push("</section>")
+    out
+}
+
+pub fn render_welcome_stage() -> str {
+    """
+    <section id="center-stage" class="center-stage">
+        <div class="chat-stream">
+            <div class="chat-stream-inner">
+                <h1 class="topbar-title">Welcome to blood-vibe</h1>
+                <p class="muted">Pick a chat from the left rail, or create a project to start a cwd-jailed coding session.</p>
+                <div class="card-actions">
+                    <button type="button" class="button button-primary" hx-post="/sessions/new" hx-target="#center-stage">+ New Chat</button>
+                    <button type="button" class="button button-secondary" hx-get="/modals/add-project" hx-target="#modal-root">+ Add Project</button>
+                </div>
+            </div>
+        </div>
+    </section>
+    """
+}
+
+// ---------------------------------------------------------------------------
+// Contextual right drawer
+// ---------------------------------------------------------------------------
+
+pub fn render_file_drawer(project_id: str, rel_path: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let found: Option<blood_vibe.store.Project> = blood_vibe.store.get_project(project_id)?
+    let out: str = ""
+    out.push("<div class=\"drawer-section\">")
+    match found {
+        .None => {
+            out.push("<p class=\"empty-state\">Project not found.</p>")
+        }
+        .Some(proj) => {
+            let safe_path: str = blood_vibe.escape_html(rel_path)
+            out.push("<h3 class=\"drawer-title monospace\">${safe_path}</h3>")
+            let content: str = try {
+                blood_vibe.tools_fs.read_file(proj.root_path, rel_path, 1u64, 200u64, true)?
+            } catch {
+                _ => "".clone(),
+            }
+            if content.is_empty() {
+                out.push("<p class=\"empty-state\">File is empty or could not be read.</p>")
+            } else {
+                out.push("<pre class=\"code-block\">${blood_vibe.escape_html(content)}</pre>")
+            }
+        }
+    }
+    out.push("</div>")
+    out
+}
+
+pub fn render_alerts_drawer() -> str needs { sql.Db } fails { sql.Error } {
+    let alerts: Vec<blood_vibe.store.Alert> = blood_vibe.store.list_alerts()?
+    let approvals: Vec<blood_vibe.store.PendingApproval> = blood_vibe.store.list_pending_approvals_by_status("pending")?
+    let out: str = ""
+    out.push("<div class=\"drawer-section\">")
+    out.push("<div class=\"drawer-header\">")
+    out.push("<h3 class=\"drawer-title\">Alerts</h3>")
+    out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/alerts/read-all\" hx-target=\"#drawer-content\">Mark all read</button>")
+    out.push("</div>")
+    if alerts.is_empty() {
+        out.push("<p class=\"empty-state\">No alerts.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for a in alerts {
+            let safe_title: str = blood_vibe.escape_html(a.title)
+            let safe_body: str = blood_vibe.escape_html(a.body)
+            let safe_kind: str = blood_vibe.escape_html(a.kind)
+            let unread: str = if a.is_read == 0i64 { " badge-danger" } else { "" }
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<span class=\"badge${unread}\">${safe_kind}</span> ")
+            out.push("<span class=\"message-content\"><strong>${safe_title}</strong></span>")
+            out.push("<div class=\"muted\">${safe_body}</div>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+
+    out.push("<div class=\"rail-section-title\">Pending Approvals</div>")
+    if approvals.is_empty() {
+        out.push("<p class=\"empty-state\">Nothing waiting.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for pa in approvals {
+            let safe_id: str = blood_vibe.escape_html(pa.id)
+            let safe_summary: str = blood_vibe.escape_html(pa.summary)
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<div class=\"message-content\">${safe_summary}</div>")
+            out.push("<span class=\"card-actions\">")
+            out.push("<button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/approvals/${safe_id}/approve\" hx-target=\"#drawer-content\">Approve</button>")
+            out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/approvals/${safe_id}/reject\" hx-target=\"#drawer-content\">Reject</button>")
+            out.push("</span>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+    out.push("</div>")
+    out
+}
+
+pub fn render_workflow_drawer(run_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let found: Option<blood_vibe.store.WorkflowRun> = blood_vibe.store.get_workflow_run(run_id)?
+    let out: str = ""
+    out.push("<div class=\"drawer-section\">")
+    match found {
+        .None => {
+            out.push("<p class=\"empty-state\">Workflow run not found.</p>")
+        }
+        .Some(run) => {
+            let safe_id: str = blood_vibe.escape_html(run.id)
+            let safe_name: str = blood_vibe.escape_html(run.workflow_name)
+            let safe_state: str = blood_vibe.escape_html(run.current_state)
+            let safe_context: str = blood_vibe.escape_html(run.context_json)
+            out.push("<div class=\"drawer-header\">")
+            out.push("<h3 class=\"drawer-title\">${safe_name}</h3>")
+            out.push("<span class=\"${status_class(run.status)}\">${blood_vibe.escape_html(run.status)}</span>")
+            out.push("</div>")
+            out.push("<div class=\"wf-stepper\">")
+            let def: Option<blood_vibe.runs.WorkflowDef> = try {
+                .Some(blood_vibe.runs.parse_workflow_def(run.definition_json)?)
+            } catch {
+                _ => .None,
+            }
+            match def {
+                .None => {
+                    out.push("<div class=\"wf-step is-active\"><span class=\"wf-step-icon\">▶</span><span class=\"wf-step-copy\"><span class=\"wf-step-title\">${safe_state}</span></span></div>")
+                }
+                .Some(wf) => {
+                    for state in wf.states {
+                        let safe_sname: str = blood_vibe.escape_html(state.name)
+                        let safe_skind: str = blood_vibe.escape_html(state.kind)
+                        let cls: str = if state.name == run.current_state { "wf-step is-active" } else { "wf-step" }
+                        out.push("<div class=\"${cls}\">")
+                        out.push("<span class=\"wf-step-icon\">·</span>")
+                        out.push("<span class=\"wf-step-copy\"><span class=\"wf-step-title\">${safe_sname}</span><span class=\"wf-step-detail\">${safe_skind}</span></span>")
+                        out.push("</div>")
+                    }
+                }
+            }
+            out.push("</div>")
+            out.push("<div class=\"field\"><span class=\"field-label\">Context</span><pre class=\"code-block\">${safe_context}</pre></div>")
+            out.push("<div class=\"card-actions\">")
+            out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/workflows/${safe_id}/step\" hx-target=\"#drawer-content\">Step</button>")
+            out.push("<button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/workflows/${safe_id}/approve\" hx-target=\"#drawer-content\">Approve</button>")
+            out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/workflows/${safe_id}/reject\" hx-target=\"#drawer-content\">Reject</button>")
+            out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/workflows/${safe_id}/cancel\" hx-target=\"#drawer-content\">Cancel</button>")
+            out.push("</div>")
+        }
+    }
+    out.push("</div>")
+    out
+}
+
+pub fn render_memory_drawer(message_id: str, offset: u64) -> str needs { sql.Db } {
+    let expansion: Option<blood_vibe.memory.MemoryExpansion> = try {
+        .Some(blood_vibe.memory.memory_expand(message_id, offset, 0u64, true)?)
+    } catch {
+        _ => .None,
+    }
+    let out: str = ""
+    out.push("<div class=\"drawer-section\">")
+    match expansion {
+        .None => {
+            out.push("<p class=\"empty-state\">Memory entry not found.</p>")
+        }
+        .Some(exp) => {
+            let safe_id: str = blood_vibe.escape_html(exp.message_id)
+            let safe_role: str = blood_vibe.escape_html(exp.role)
+            let safe_text: str = blood_vibe.escape_html(exp.text)
+            out.push("<div class=\"drawer-header\">")
+            out.push("<h3 class=\"drawer-title\">Memory</h3>")
+            out.push("<span class=\"badge project-pill\">${safe_role}</span>")
+            out.push("</div>")
+            out.push("<pre class=\"code-block\">${safe_text}</pre>")
+            if !exp.replies_text.is_empty() {
+                out.push("<div class=\"rail-section-title\">Replies</div>")
+                out.push("<pre class=\"code-block\">${blood_vibe.escape_html(exp.replies_text)}</pre>")
+            }
+            if exp.next_offset >= 0i64 {
+                out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/memory/${safe_id}?offset=${exp.next_offset}\" hx-target=\"#drawer-content\">Next page</button>")
+            }
+        }
+    }
+    out.push("</div>")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Modals
+// ---------------------------------------------------------------------------
+
+pub fn render_settings_modal() -> str needs { sql.Db } fails { sql.Error } {
+    let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
+    let out: str = ""
+    out.push("<div class=\"modal-overlay\">")
+    out.push("<div class=\"modal-card\">")
+    out.push("<div class=\"modal-header\"><h2 class=\"modal-title\">Settings</h2><button type=\"button\" class=\"icon-button\" onclick=\"document.getElementById('modal-root').innerHTML=''\">×</button></div>")
+    out.push("<div class=\"modal-body\">")
+    out.push("<div class=\"rail-section-title\">Providers</div>")
+    if providers.is_empty() {
+        out.push("<p class=\"empty-state\">No providers configured.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for p in providers {
+            let safe_name: str = blood_vibe.escape_html(p.name)
+            let safe_url: str = blood_vibe.escape_html(p.base_url)
+            let safe_model: str = blood_vibe.escape_html(p.default_model)
+            let masked: str = blood_vibe.escape_html(mask_api_key(p.api_key))
+            out.push("<li class=\"rail-list-item\">")
+            out.push("<span class=\"project-pill\">${safe_name}</span> ")
+            out.push("<span class=\"muted monospace\">${safe_url}</span>")
+            out.push("<div class=\"muted\">key: ${masked} · model: ${safe_model}</div>")
+            out.push("</li>")
+        }
+        out.push("</ul>")
+    }
+
+    out.push("<div class=\"rail-section-title\">Add Provider</div>")
+    out.push("<form hx-post=\"/providers\" hx-target=\"#modal-root\">")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-name\">Name</label><input class=\"input\" id=\"provider-name\" name=\"name\" placeholder=\"OpenRouter\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-url\">Base URL</label><input class=\"input\" id=\"provider-url\" name=\"base_url\" placeholder=\"https://openrouter.ai/api/v1\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-key\">API Key</label><input class=\"input\" id=\"provider-key\" name=\"api_key\" type=\"password\" placeholder=\"sk-...\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"provider-model\">Default Model</label><input class=\"input\" id=\"provider-model\" name=\"default_model\" placeholder=\"openai/gpt-4o-mini\"></div>")
+    out.push("<div class=\"modal-footer\"><button type=\"button\" class=\"button button-ghost\" onclick=\"document.getElementById('modal-root').innerHTML=''\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Add Provider</button></div>")
+    out.push("</form>")
+    out.push("</div>")
+    out.push("</div>")
+    out.push("</div>")
+    out
+}
+
+pub fn render_add_project_modal() -> str {
+    """
+    <div class="modal-overlay">
+        <div class="modal-card">
+            <div class="modal-header"><h2 class="modal-title">Add Project</h2><button type="button" class="icon-button" onclick="document.getElementById('modal-root').innerHTML=''">×</button></div>
+            <form hx-post="/projects" hx-target="#modal-root">
+                <div class="modal-body">
+                    <div class="field"><label class="field-label" for="project-name">Name</label><input class="input" id="project-name" name="name" placeholder="My Project"></div>
+                    <div class="field"><label class="field-label" for="project-root">Root Path</label><input class="input" id="project-root" name="root_path" placeholder="/home/user/code/my-project"></div>
+                    <div class="field"><label class="field-label" for="project-shell">Default Shell</label><input class="input" id="project-shell" name="default_shell" value="cmd.exe"></div>
+                    <div class="field"><label class="field-label" for="project-model">Default Model</label><input class="input" id="project-model" name="default_model" placeholder="openai/gpt-4o-mini"></div>
+                </div>
+                <div class="modal-footer"><button type="button" class="button button-ghost" onclick="document.getElementById('modal-root').innerHTML=''">Cancel</button><button type="submit" class="button button-primary">Add Project</button></div>
+            </form>
+        </div>
+    </div>
+    """
+}
