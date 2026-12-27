@@ -2319,26 +2319,66 @@ pre.memory-hit {
   gap: 8px;
 }
 
-/* Full-width detail views shown in the main window (file, workflow, job, memory). */
+/* Full-width workspace & detail views shown in #center-stage (Files, Runs, Jobs, Memory).
+   Matches the Chat window's 60px top bar and generous 20px 24px centered content column. */
+.center-pane,
 .detail-stage {
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
-  gap: 12px;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px;
+  padding: 0;
+  background: var(--bg);
 }
 
 .detail-stage-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 0 0 12px;
+  gap: 12px;
+  min-height: 60px;
+  padding: 6px 24px;
   border-bottom: 1px solid var(--border);
+  background: var(--bg);
   flex-shrink: 0;
+}
+
+.center-pane > .drawer-section,
+.detail-stage > .drawer-section {
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 24px 28px;
+  gap: 14px;
+  box-sizing: border-box;
+}
+
+.center-pane > .drawer-section h2,
+.detail-stage > .drawer-section h2 {
+  margin: 0 0 4px;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.center-pane > .drawer-section .rail-section,
+.detail-stage > .drawer-section .rail-section {
+  gap: 12px;
+}
+
+.center-pane > .drawer-section .rail-list,
+.detail-stage > .drawer-section .rail-list {
+  gap: 10px;
+}
+
+.center-pane > .drawer-section .rail-list-item,
+.detail-stage > .drawer-section .rail-list-item {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 10px;
 }
 
 .detail-return-button {
