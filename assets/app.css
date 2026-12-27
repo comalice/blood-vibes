@@ -959,6 +959,17 @@ pre {
   flex-shrink: 0;
 }
 
+.saved-notice {
+  margin: 0 0 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(139, 221, 177, 0.35);
+  background: var(--add);
+  color: var(--success);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
 /* Searchable, Scrollable Model Picker */
 .model-picker {
   position: relative;
@@ -1140,6 +1151,18 @@ pre {
   border-color: rgba(255, 204, 135, 0.35);
   background: var(--warn-tint);
   color: var(--warn);
+}
+
+.badge-success {
+  border-color: rgba(139, 221, 177, 0.35);
+  background: var(--add);
+  color: var(--success);
+}
+
+.badge-danger {
+  border-color: rgba(255, 165, 173, 0.35);
+  background: var(--del);
+  color: var(--danger);
 }
 
 /* Mobile rail scrim & toggle — NEVER take a grid cell on desktop */
@@ -1715,12 +1738,27 @@ pre.memory-hit {
 
 .tool-pill-meta {
   color: var(--text-muted);
-  word-break: break-all;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .tool-check {
   display: inline-flex;
   color: var(--success);
+}
+
+.tool-fail {
+  display: inline-flex;
+  color: var(--danger);
+}
+
+.drawer-item-title {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text);
 }
 
 .tool-chevron {

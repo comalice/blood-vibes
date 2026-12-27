@@ -382,6 +382,24 @@ pub fn render_shell(
             inner.appendChild(thinking);
             stream.scrollTop = stream.scrollHeight;
         }
+        function bvClearThinking() {
+            var rows = document.querySelectorAll('.thinking-row');
+            for (var i = 0; i < rows.length; i++) rows[i].remove();
+        }
+        document.body.addEventListener('htmx:abort', function() {
+            bvClearThinking();
+            var inner = document.querySelector('#chat-stream .chat-stream-inner');
+            if (!inner) return;
+            var notice = document.createElement('div');
+            notice.className = 'chat-notice muted';
+            notice.textContent = 'Response stopped.';
+            inner.appendChild(notice);
+            var stream = document.getElementById('chat-stream');
+            if (stream) stream.scrollTop = stream.scrollHeight;
+        });
+        document.body.addEventListener('htmx:responseError', function() {
+            bvClearThinking();
+        });
         function bvCopyCode(btn) {
             if (!navigator.clipboard || !btn.parentElement) return;
             var code = btn.parentElement.querySelector('pre code');

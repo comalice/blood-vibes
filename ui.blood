@@ -337,6 +337,18 @@ priv fn provider_display_name(providers: Vec<blood_vibe.store.Provider>, provide
     provider_id.clone()
 }
 
+priv fn project_display_name(projects: Vec<blood_vibe.store.Project>, project_id: str) -> str {
+    if project_id.is_empty() {
+        return "General".clone()
+    }
+    for project in projects {
+        if project.id == project_id {
+            return project.name.clone()
+        }
+    }
+    project_id.clone()
+}
+
 priv fn model_role_label(role: str) -> str {
     if role == "chat" {
         "Chat (default)".clone()
@@ -491,6 +503,12 @@ pub fn render_rail_chats(project_id: str) -> str needs { sql.Db } fails { sql.Er
 /// project filter is applied to archived rows here because the store exposes
 /// an all-project archived query.
 pub fn render_rail_chats_view(project_id: str, show_archived: bool) -> str needs { sql.Db } fails { sql.Error } {
+    render_rail_chats_with_active(project_id, show_archived, "")?
+}
+
+/// Renders the chat list and marks `active_session_id` with `.is-active` so the
+/// current selection survives server-side swaps of the rail.
+pub fn render_rail_chats_with_active(project_id: str, show_archived: bool, active_session_id: str) -> str needs { sql.Db } fails { sql.Error } {
     let candidates: Vec<blood_vibe.store.Session> = if show_archived {
         blood_vibe.store.list_archived_sessions()?
     } else {
@@ -546,7 +564,8 @@ pub fn render_rail_chats_view(project_id: str, show_archived: bool) -> str needs
             let safe_title: str = blood_vibe.escape_html(session.title)
             let archive_action: str = if show_archived { "unarchive" } else { "archive" }
             let archive_label: str = if show_archived { "Unarchive session" } else { "Archive session" }
-            out.push("<li class=\"rail-list-item rail-chat-row\">")
+            let active_class: str = if session.id == active_session_id { " is-active" } else { "" }
+            out.push("<li class=\"rail-list-item rail-chat-row${active_class}\">")
             out.push("<button type=\"button\" class=\"rail-chat-main\" hx-get=\"/sessions/${safe_id}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\" onclick=\"bvSyncProjectContext('${safe_project_id}');bvSelectChatRow(this)\">")
             out.push("<span class=\"rail-chat-icon\">${chat_icon}</span><span class=\"rail-chat-title\">${safe_title}</span>")
             out.push("</button>")
@@ -750,13 +769,9 @@ pub fn render_rail_runs(project_id: str) -> str needs { sql.Db, std.sys.Fs } fai
 /// runs, jobs and schedules. `session_id` is carried into each launch so the
 /// resulting run stays bound to the chatting session.
 pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let project: Option<blood_vibe.store.Project> = if project_id.is_empty() {
-        let projects: Vec<blood_vibe.store.Project> = blood_vibe.store.list_archived_projects(0i64)?
-        if projects.is_empty() {
-            .None
-        } else {
-            .Some(projects[0].clone())
-        }
+    let general: bool = project_id.is_empty()
+    let project: Option<blood_vibe.store.Project> = if general {
+        .None
     } else {
         blood_vibe.store.get_project(project_id)?
     }
@@ -785,11 +800,19 @@ pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql
     } else {
         blood_vibe.store.list_schedules_by_project(effective_id)?
     }
+    let all_projects: Vec<blood_vibe.store.Project> = if general {
+        blood_vibe.store.list_projects()?
+    } else {
+        []
+    }
 
     let play_icon: str = blood_vibe.icon_sized("play", 15u64)
     let out: str = ""
     out.push("<div class=\"rail-section\">")
-    out.push("<div class=\"rail-section-title\">Workflows</div>")
+    if general {
+        out.push("<div class=\"rail-section-title\">Workspace Activity</div>")
+    }
+    out.push("<div class=\"rail-section-title\">${if general { "Workflow Templates" } else { "Workflows" }}</div>")
     if workflows.is_empty() {
         out.push("<p class=\"empty-state\">No workflows.</p>")
     } else {
@@ -821,8 +844,14 @@ pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql
             let safe_id: str = blood_vibe.escape_html(r.id)
             let safe_name: str = blood_vibe.escape_html(r.workflow_name)
             let safe_state: str = blood_vibe.escape_html(r.current_state)
+            let badge: str = if general {
+                "<span class=\"badge project-pill\">${blood_vibe.escape_html(project_display_name(all_projects, r.project_id.clone()))}</span> "
+            } else {
+                "".clone()
+            }
             out.push("<li class=\"rail-list-item\">")
             out.push("<button type=\"button\" class=\"button button-ghost button-small\" hx-get=\"/drawer/workflow/${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">")
+            out.push(badge)
             out.push("<span class=\"rail-label\">${safe_name}</span>")
             out.push("<span class=\"${status_class(r.status)}\">${blood_vibe.escape_html(r.status)}</span>")
             out.push("<span class=\"tool-pill-meta\">${safe_state}</span>")
@@ -840,8 +869,14 @@ pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql
         for j in jobs {
             let safe_id: str = blood_vibe.escape_html(j.id)
             let safe_group: str = blood_vibe.escape_html(j.group_name)
+            let badge: str = if general {
+                "<span class=\"badge project-pill\">${blood_vibe.escape_html(project_display_name(all_projects, j.project_id.clone()))}</span> "
+            } else {
+                "".clone()
+            }
             out.push("<li class=\"rail-list-item\">")
             out.push("<button type=\"button\" class=\"button button-ghost button-small\" hx-get=\"/drawer/job/${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">")
+            out.push(badge)
             out.push("<span class=\"rail-label\">${safe_group}</span>")
             out.push("<span class=\"${status_class(j.status)}\">${blood_vibe.escape_html(j.status)}</span>")
             out.push("</button>")
@@ -858,7 +893,13 @@ pub fn render_rail_runs_for(project_id: str, session_id: str) -> str needs { sql
         for s in schedules {
             let safe_title: str = blood_vibe.escape_html(s.title)
             let safe_spec: str = blood_vibe.escape_html(s.schedule_spec)
+            let badge: str = if general {
+                "<span class=\"badge project-pill\">${blood_vibe.escape_html(project_display_name(all_projects, s.project_id.clone()))}</span> "
+            } else {
+                "".clone()
+            }
             out.push("<li class=\"rail-list-item\">")
+            out.push(badge)
             out.push("<span class=\"rail-label\">${safe_title}</span> ")
             out.push("<span class=\"tool-pill-meta\">${safe_spec}</span>")
             out.push("</li>")
@@ -1027,6 +1068,7 @@ priv fn render_tool_call_chips(messages: Vec<blood_vibe.store.Message>, tool_cal
     }
     let terminal_icon: str = blood_vibe.icon_sized("terminal", 14u64)
     let check_icon: str = blood_vibe.icon_sized("check", 14u64)
+    let x_icon: str = blood_vibe.icon_sized("x", 14u64)
     let down_icon: str = blood_vibe.icon_sized("down", 12u64)
     let out: str = ""
     for call in parsed {
@@ -1034,7 +1076,13 @@ priv fn render_tool_call_chips(messages: Vec<blood_vibe.store.Message>, tool_cal
         let safe_arguments: str = blood_vibe.escape_html(call.arguments_json)
         let output: str = tool_output(messages, call.id)
         let safe_output: str = blood_vibe.escape_html(if output.is_empty() { "No output returned." } else { output })
-        out.push("<details class=\"tool-pill\"><summary><span class=\"tool-terminal\">${terminal_icon}</span><span class=\"tool-pill-name\">${safe_name}</span><span class=\"tool-pill-meta\">${safe_arguments}</span><span class=\"tool-check\">${check_icon}</span><span class=\"tool-chevron\">${down_icon}</span></summary><div class=\"tool-pill-body\">${safe_output}</div></details>")
+        let failed: bool = output.starts_with("Tool failed:") || output.starts_with("Error:") || output.starts_with("unknown tool")
+        let indicator: str = if failed {
+            "<span class=\"tool-fail\">${x_icon}</span>"
+        } else {
+            "<span class=\"tool-check\">${check_icon}</span>"
+        }
+        out.push("<details class=\"tool-pill\"><summary><span class=\"tool-terminal\">${terminal_icon}</span><span class=\"tool-pill-name\">${safe_name}</span><span class=\"tool-pill-meta\">${safe_arguments}</span>${indicator}<span class=\"tool-chevron\">${down_icon}</span></summary><div class=\"tool-pill-body\">${safe_output}</div></details>")
     }
     out
 }
@@ -1087,7 +1135,7 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     let active_runs: Vec<blood_vibe.store.WorkflowRun> = blood_vibe.store.list_workflow_runs_by_session(session.id)?
 
     let branch_icon: str = blood_vibe.icon_sized("branch", 16u64)
-    let more_icon: str = blood_vibe.icon("more")
+    let folder_icon: str = blood_vibe.icon("folder")
     let settings_icon: str = blood_vibe.icon("settings")
     let flow_icon: str = blood_vibe.icon_sized("flow", 16u64)
     let user_icon: str = blood_vibe.icon_sized("user", 15u64)
@@ -1122,7 +1170,7 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
         out.push("<button type=\"button\" class=\"badge badge-warning\" title=\"Review auto-approve settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\">${auto_label}</button>")
     }
     out.push("<button type=\"button\" class=\"button button-ghost model-button\" title=\"Session settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\"><span class=\"model-status-dot\"></span><span>${safe_model}</span></button>")
-    out.push("<button type=\"button\" class=\"icon-button\" title=\"Move to project\" aria-label=\"Move chat to project\" hx-get=\"/sessions/${safe_id}/move-project\" hx-target=\"#modal-root\">${more_icon}</button>")
+    out.push("<button type=\"button\" class=\"icon-button\" title=\"Move chat to project\" aria-label=\"Move chat to project\" hx-get=\"/sessions/${safe_id}/move-project\" hx-target=\"#modal-root\">${folder_icon}</button>")
     out.push("<button type=\"button\" class=\"icon-button\" title=\"Chat settings\" aria-label=\"Chat settings\" hx-get=\"/sessions/${safe_id}/settings\" hx-target=\"#modal-root\">${settings_icon}</button>")
     out.push("<button type=\"button\" class=\"button button-secondary chat-workflow-button\" aria-label=\"Chat workflow\" hx-get=\"/workflows?project_id=${safe_project_id}&session_id=${safe_id}\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">${flow_icon}<span>Chat workflow</span></button>")
     out.push("</div>")
@@ -1247,6 +1295,16 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
 /// Session-only controls live behind the top-bar gear so the conversation
 /// header stays limited to context, the current model, and workflows.
 pub fn render_session_settings_modal(session_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    render_session_settings_modal_inner(session_id, false)?
+}
+
+/// Renders the chat settings modal after a successful rename, with an explicit
+/// "Saved" notice so the result is never ambiguous.
+pub fn render_session_settings_modal_saved(session_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    render_session_settings_modal_inner(session_id, true)?
+}
+
+priv fn render_session_settings_modal_inner(session_id: str, saved: bool) -> str needs { sql.Db } fails { sql.Error } {
     let found: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id)?
     let session: blood_vibe.store.Session = match found {
         .Some(s) => s.clone(),
@@ -1271,6 +1329,9 @@ pub fn render_session_settings_modal(session_id: str) -> str needs { sql.Db } fa
     out.push("<div class=\"modal-body\">")
 
     out.push("<div class=\"rail-section-title\">Rename / Auto-title</div>")
+    if saved {
+        out.push("<p class=\"saved-notice\">Saved</p>")
+    }
     out.push("<form hx-post=\"/sessions/${safe_id}/rename\" hx-target=\"#modal-root\">")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"session-title\">Session Title</label><input class=\"input\" id=\"session-title\" name=\"title\" value=\"${safe_title}\"></div>")
     out.push("<button type=\"submit\" class=\"button button-small button-primary\">Rename</button>")
@@ -1279,7 +1340,7 @@ pub fn render_session_settings_modal(session_id: str) -> str needs { sql.Db } fa
 
     out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Model</div>")
     out.push("<form hx-post=\"/sessions/${safe_id}/model\" hx-target=\"#center-stage\" hx-on::after-request=\"${close_modal}\">")
-    out.push(render_model_picker(providers, models, session.provider_id, session.model, true))
+    out.push(render_model_picker(providers, models, session.provider_id, session.model, false))
     out.push("<button type=\"submit\" class=\"button button-small button-primary\">Save Model</button>")
     out.push("</form>")
 
@@ -1303,6 +1364,16 @@ pub fn render_session_settings_modal(session_id: str) -> str needs { sql.Db } fa
 }
 
 pub fn render_project_settings_modal(project_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    render_project_settings_modal_inner(project_id, false)?
+}
+
+/// Renders the project settings modal after a successful save, showing an
+/// explicit "Saved" notice without stacking scroll containers.
+pub fn render_project_settings_modal_saved(project_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    render_project_settings_modal_inner(project_id, true)?
+}
+
+priv fn render_project_settings_modal_inner(project_id: str, saved: bool) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let found: Option<blood_vibe.store.Project> = blood_vibe.store.get_project(project_id)?
     let project: blood_vibe.store.Project = match found {
         .Some(p) => p.clone(),
@@ -1328,19 +1399,20 @@ pub fn render_project_settings_modal(project_id: str) -> str needs { sql.Db, std
     out.push("<div class=\"modal-overlay\">")
     out.push("<div class=\"modal-card\">")
     out.push("<div class=\"modal-header\"><h2 class=\"modal-title\">Project Settings</h2><button type=\"button\" class=\"icon-button\" aria-label=\"Close project settings\" onclick=\"${close_modal}\">${close_icon}</button></div>")
-    out.push("<form hx-post=\"/projects/${safe_id}/settings\" hx-target=\"#modal-root\">")
     out.push("<div class=\"modal-body\">")
+    out.push("<div class=\"rail-section-title\">Project Details</div>")
+    if saved {
+        out.push("<p class=\"saved-notice\">Saved</p>")
+    }
+    out.push("<form id=\"project-settings-form\" hx-post=\"/projects/${safe_id}/settings\" hx-target=\"#modal-root\">")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-settings-name\">Name</label><input class=\"input\" id=\"project-settings-name\" name=\"name\" value=\"${safe_name}\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-settings-root\">Root Path</label><input class=\"input\" id=\"project-settings-root\" name=\"root_path\" value=\"${safe_root}\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-settings-shell\">Default Shell</label><input class=\"input\" id=\"project-settings-shell\" name=\"default_shell\" value=\"${safe_shell}\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\">Default Model</label>")
     out.push(render_model_picker(providers, models, project.default_provider_id, project.default_model, false))
     out.push("</div>")
-    out.push("</div>")
-    out.push("<div class=\"modal-footer\"><button type=\"button\" class=\"button button-ghost\" onclick=\"${close_modal}\">Cancel</button><button type=\"submit\" class=\"button button-primary\">Save Project</button></div>")
     out.push("</form>")
-    out.push("<div class=\"modal-body\">")
-    out.push("<div class=\"rail-section-title\">Project Skills</div>")
+    out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Project Skills</div>")
     if project_skills.is_empty() && disk_skills.is_empty() {
         out.push("<p class=\"empty-state\">No project skills yet.</p>")
     } else {
@@ -1381,11 +1453,13 @@ pub fn render_project_settings_modal(project_id: str) -> str needs { sql.Db, std
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-skill-body\">Body</label><textarea class=\"input\" id=\"project-skill-body\" name=\"body\" rows=\"5\"></textarea></div>")
     out.push("<button type=\"submit\" class=\"button button-small button-primary\">Add Skill</button>")
     out.push("</form></details>")
-    out.push("</div>")
-    out.push("<div class=\"modal-body\"><div class=\"card-actions\">")
+    out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Lifecycle</div>")
+    out.push("<div class=\"card-actions\">")
     out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-post=\"/projects/${safe_id}/${archive_action}\" hx-target=\"#rail-content\" hx-on::after-request=\"${close_modal}\">${archive_label}</button>")
     out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/projects/${safe_id}/delete\" hx-target=\"#rail-content\" hx-confirm=\"Delete this project? This cannot be undone.\" hx-on::after-request=\"${close_modal}\">Delete</button>")
-    out.push("</div></div>")
+    out.push("</div>")
+    out.push("</div>")
+    out.push("<div class=\"modal-footer\"><button type=\"button\" class=\"button button-ghost\" onclick=\"${close_modal}\">Cancel</button><button type=\"submit\" form=\"project-settings-form\" class=\"button button-primary\">Save Project</button></div>")
     out.push("</div>")
     out.push("</div>")
     out
@@ -1431,7 +1505,7 @@ pub fn render_move_project_modal(session_id: str) -> str needs { sql.Db } fails 
     out.push("<form hx-post=\"/sessions/${safe_id}/move-project\" hx-target=\"#center-stage\" hx-on::after-request=\"${close_modal}\">")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-new-name\">Name</label><input class=\"input\" id=\"move-new-name\" name=\"new_project_name\" placeholder=\"My Project\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-new-root\">Root Path</label><input class=\"input\" id=\"move-new-root\" name=\"new_project_root\" value=\"${safe_default_dir}\" placeholder=\"/home/user/code/my-project\"></div>")
-    out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-new-shell\">Default Shell</label><input class=\"input\" id=\"move-new-shell\" name=\"new_project_shell\" value=\"cmd.exe\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"move-new-shell\">Default Shell</label><input class=\"input\" id=\"move-new-shell\" name=\"new_project_shell\" placeholder=\"cmd.exe (Windows) or sh (Linux)\"></div>")
     out.push("<button type=\"submit\" class=\"button button-primary\">Create &amp; Move</button>")
     out.push("</form>")
     out.push("</div>")
@@ -1576,7 +1650,7 @@ pub fn render_alerts_drawer() -> str needs { sql.Db } fails { sql.Error } {
             let unread: str = if a.is_read == 0i64 { " badge-danger" } else { "" }
             out.push("<li class=\"rail-list-item\">")
             out.push("<span class=\"badge${unread}\">${safe_kind}</span> ")
-            out.push("<span class=\"message-content\"><strong>${safe_title}</strong></span>")
+            out.push("<span class=\"drawer-item-title\"><strong>${safe_title}</strong></span>")
             out.push("<div class=\"muted\">${safe_body}</div>")
             out.push("</li>")
         }
@@ -1595,7 +1669,7 @@ pub fn render_alerts_drawer() -> str needs { sql.Db } fails { sql.Error } {
             let safe_kind: str = blood_vibe.escape_html(pa.kind)
             let safe_preview: str = blood_vibe.escape_html(pa.diff_or_cmd)
             out.push("<li class=\"rail-list-item\">")
-            out.push("<div class=\"message-content\">${safe_summary}</div>")
+            out.push("<div class=\"drawer-item-title\">${safe_summary}</div>")
             out.push("<details class=\"tool-pill\"><summary><span class=\"tool-pill-name\">${safe_kind}</span><span class=\"tool-pill-meta\">preview</span></summary><div class=\"tool-pill-body\"><pre>${safe_preview}</pre></div></details>")
             out.push("<span class=\"card-actions\">")
             out.push("<button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/sessions/${safe_session_id}\" hx-target=\"#center-stage\" onclick=\"document.getElementById('app-shell').classList.remove('drawer-open')\">View in chat</button>")
@@ -1901,7 +1975,7 @@ pub fn render_settings_models_modal() -> str needs { sql.Db } fails { sql.Error 
         }
         out.push("<div class=\"field\"><label class=\"field-label\">${safe_label}</label>")
         out.push(render_model_picker(providers, models, sel_prov, sel_mod, true))
-        out.push("<button type=\"submit\" class=\"button button-small button-primary\">Save</button>")
+        out.push("<p class=\"muted\">Saves automatically</p>")
         out.push("</div>")
         out.push("</form>")
     }
@@ -1991,14 +2065,21 @@ pub fn render_model_form() -> str needs { sql.Db } fails { sql.Error } {
     out
 }
 
-pub fn render_add_project_modal() -> str {
-    render_add_project_modal_with_default("")
+pub fn render_add_project_modal() -> str needs { sql.Db } fails { sql.Error } {
+    render_add_project_modal_with_default("")?
 }
 
-pub fn render_add_project_modal_with_default(default_dir: str) -> str {
+pub fn render_add_project_modal_with_default(default_dir: str) -> str needs { sql.Db } fails { sql.Error } {
+    let providers: Vec<blood_vibe.store.Provider> = blood_vibe.store.list_providers()?
+    let models: Vec<blood_vibe.store.ModelEntry> = blood_vibe.store.list_models()?
     let close_icon: str = blood_vibe.icon("x")
     let plus_icon: str = blood_vibe.icon("plus")
     let safe_default_dir: str = blood_vibe.escape_html(default_dir)
+    let model_field: str = if models.is_empty() {
+        "<div class=\"field\"><label class=\"field-label\" for=\"project-model\">Default Model</label><input class=\"input\" id=\"project-model\" name=\"default_model\" placeholder=\"openai/gpt-4o-mini\"></div>".clone()
+    } else {
+        "<div class=\"field\"><label class=\"field-label\">Default Model</label>${render_model_picker(providers, models, "", "", false)}</div>"
+    }
     """
     <div class="modal-overlay">
         <div class="modal-card">
@@ -2007,8 +2088,8 @@ pub fn render_add_project_modal_with_default(default_dir: str) -> str {
                 <div class="modal-body">
                     <div class="field"><label class="field-label" for="project-name">Name</label><input class="input" id="project-name" name="name" placeholder="My Project"></div>
                     <div class="field"><label class="field-label" for="project-root">Root Path</label><input class="input" id="project-root" name="root_path" value="${safe_default_dir}" placeholder="/home/user/code/my-project"></div>
-                    <div class="field"><label class="field-label" for="project-shell">Default Shell</label><input class="input" id="project-shell" name="default_shell" value="cmd.exe"></div>
-                    <div class="field"><label class="field-label" for="project-model">Default Model</label><input class="input" id="project-model" name="default_model" placeholder="openai/gpt-4o-mini"></div>
+                    <div class="field"><label class="field-label" for="project-shell">Default Shell</label><input class="input" id="project-shell" name="default_shell" placeholder="cmd.exe (Windows) or sh (Linux)"></div>
+                    ${model_field}
                 </div>
                 <div class="modal-footer"><button type="button" class="button button-ghost" onclick="document.getElementById('modal-root').innerHTML=''">Cancel</button><button type="submit" class="button button-primary">${plus_icon}<span>Add Project</span></button></div>
             </form>

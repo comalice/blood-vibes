@@ -105,6 +105,9 @@ test "GET root renders the full application shell" {
         assert body.contains("function bvSelectChatRow(btn)")
         assert body.contains("document.documentElement.setAttribute('data-theme', next)")
         assert body.contains("shell.classList.remove('rail-collapsed')")
+        assert body.contains("htmx:abort")
+        assert body.contains("htmx:responseError")
+        assert body.contains("Response stopped.")
     }
 }
 
@@ -379,6 +382,9 @@ test "Settings models tab registers models, assigns roles, and switches session 
         )
         assert add_model.status == 200u16
         assert response_text(add_model).contains("deepseek/deepseek-v4.1-flash")
+
+        assert !response_text(add_model).contains(">Save</button>")
+        assert response_text(add_model).contains("Saves automatically")
 
         let set_role: http.Response = http.call(
             .Post,
@@ -766,6 +772,8 @@ test "GET drawer job reads the real log contents and offers Stop job" {
         assert body.contains("hx-trigger=\"every 2s\"")
         assert body.contains("hx-post=\"/jobs/job-1/cancel\"")
         assert body.contains("Stop job")
+        assert body.contains("drawer-subheader")
+        assert !body.contains("drawer-header")
     }
 }
 
@@ -922,5 +930,168 @@ test "GET drawer file honors encoded paths and the start query" {
         assert body.contains("line 201\n")
         assert !body.contains("line 1\n")
         assert !body.contains("Load next 200 lines")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2: OOB sync, workspace scoping, project model wiring
+// ---------------------------------------------------------------------------
+
+test "POST sessions rename returns a saved modal plus rail and center-stage OOB" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "project-1", "Old title"))?
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/rename",
+            "Content-Type: application/x-www-form-urlencoded",
+            "title=Brand+New+Title",
+        )
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("saved-notice")
+        assert body.contains(">Saved</p>")
+        assert body.contains("id=\"rail-content\" hx-swap-oob=\"innerHTML\"")
+        assert body.contains("rail-chat-row is-active")
+        assert body.contains("Brand New Title")
+        assert body.contains("id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"outerHTML\"")
+        let stored: Option<blood_vibe.store.Session> = blood_vibe.store.get_session("session-1")?
+        assert stored is .Some(session) && session.title == "Brand New Title"
+    }
+}
+
+test "POST sessions autotitle appends the rail OOB fragment" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "", "General chat"))?
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/autotitle",
+            "Content-Type: application/x-www-form-urlencoded",
+            "",
+        )
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("id=\"rail-content\" hx-swap-oob=\"innerHTML\"")
+        assert body.contains("rail-chat-row is-active")
+    }
+}
+
+test "POST sessions delete replaces the rail and the open center stage" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "project-1", "Doomed chat"))?
+        let response: http.Response = http.call(
+            .Post,
+            "/sessions/session-1/delete",
+            "Content-Type: application/x-www-form-urlencoded",
+            "project_id=project-1",
+        )
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"outerHTML\"")
+        assert body.contains("PROJECT OVERVIEW")
+        assert blood_vibe.store.list_sessions()?.is_empty()
+
+        let _ = blood_vibe.store.create_session(seed_session("session-2", "", "General doomed"))?
+        let general_response: http.Response = http.call(
+            .Post,
+            "/sessions/session-2/delete",
+            "Content-Type: application/x-www-form-urlencoded",
+            "project_id=",
+        )
+        let general_body: str = response_text(general_response)
+        assert general_response.status == 200u16
+        assert general_body.contains("id=\"center-stage\" class=\"center-stage\" hx-swap-oob=\"outerHTML\"")
+        assert general_body.contains("NO PROJECT SELECTED")
+    }
+}
+
+test "POST projects wires model_ref into the default provider and model" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_provider(seed_provider())?
+        let response: http.Response = http.call(
+            .Post,
+            "/projects",
+            "Content-Type: application/x-www-form-urlencoded",
+            "name=Wired&root_path=%2Fwork%2Fwired&model_ref=provider-1%3A%3Aproject-model",
+        )
+        assert response.status == 200u16
+        let projects: Vec<blood_vibe.store.Project> = blood_vibe.store.list_projects()?
+        assert projects.len() == 1u64
+        assert projects[0].default_provider_id == "provider-1"
+        assert projects[0].default_model == "project-model"
+    }
+}
+
+test "GET rail runs shows workspace activity when no project is selected" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_job(seed_job("job-1", "running", ""))?
+        let response: http.Response = http.call(.Get, "/rail/runs")
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("Workspace Activity")
+        assert body.contains("Workflow Templates")
+        assert body.contains("Alpha")
+        assert body.contains("/drawer/job/job-1")
+    }
+}
+
+test "GET root marks the active chat row server-side" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        let _ = blood_vibe.store.create_session(seed_session("session-1", "project-1", "Active chat"))?
+        let response: http.Response = http.call(.Get, "/")
+        let body: str = response_text(response)
+        assert response.status == 200u16
+        assert body.contains("rail-chat-row is-active")
     }
 }

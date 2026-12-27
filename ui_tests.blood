@@ -225,6 +225,34 @@ test "render_rail_projects shows an empty state with no projects" {
     }
 }
 
+test "status_class maps terminal states to semantic badges" {
+    assert status_class("succeeded") == "badge badge-success"
+    assert status_class("completed") == "badge badge-success"
+    assert status_class("running") == "badge badge-info"
+    assert status_class("awaiting_approval") == "badge badge-warning"
+    assert status_class("failed") == "badge badge-danger"
+    assert status_class("cancelled") == "badge badge-danger"
+    assert status_class("interrupted") == "badge badge-danger"
+}
+
+test "render_tool_call_chips marks failed tool output honestly" {
+    let failed_messages: Vec<blood_vibe.store.Message> = []
+    let failed: blood_vibe.store.Message = make_message("m-1", "s-1", "tool", "Tool failed: boom")
+    failed.tool_call_id = "call-1"
+    failed_messages.push(failed)
+    let failed_html: str = render_tool_call_chips(failed_messages, "[{\"id\":\"call-1\",\"name\":\"run\",\"arguments_json\":\"{}\"}]")
+    assert failed_html.contains("tool-fail")
+    assert !failed_html.contains("tool-check")
+
+    let ok_messages: Vec<blood_vibe.store.Message> = []
+    let ok: blood_vibe.store.Message = make_message("m-2", "s-1", "tool", "file contents")
+    ok.tool_call_id = "call-2"
+    ok_messages.push(ok)
+    let ok_html: str = render_tool_call_chips(ok_messages, "[{\"id\":\"call-2\",\"name\":\"run\",\"arguments_json\":\"{}\"}]")
+    assert ok_html.contains("tool-check")
+    assert !ok_html.contains("tool-fail")
+}
+
 test "render_rail_chats shows the project pill, title, model, and a center-stage load" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         blood_vibe.store.init_schema()?
@@ -266,6 +294,42 @@ test "render_rail_files lists clickable files and opens the drawer" {
         let general: str = render_rail_files("")?
         assert general.contains("General chats have no project folder. Select a project above to browse files.")
         assert !general.contains("src/main.blood")
+    }
+}
+
+test "render_rail_runs_for scopes honestly to a project or the workspace" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
+        let def: str = blood_vibe.runs.builtin_preset_json()
+        let _ = blood_vibe.runs.workflow_launch("r-1", "p-1", "s-1", def, "{}", "", 1i64)?
+        assert blood_vibe.store.create_job(make_job("j-1"))? == 1
+        assert blood_vibe.store.create_schedule(make_schedule("sch-1", "Daily digest"))? == 1
+
+        let workspace: str = render_rail_runs_for("", "")?
+        assert workspace.contains("Workspace Activity")
+        assert workspace.contains("Workflow Templates")
+        assert workspace.contains("Alpha")
+        assert workspace.contains("/drawer/workflow/r-1")
+        assert workspace.contains("/drawer/job/j-1")
+        assert workspace.contains("Daily digest")
+
+        let project: str = render_rail_runs_for("p-1", "")?
+        assert !project.contains("Workspace Activity")
+        assert project.contains("Workflows")
+    }
+}
+
+test "render_rail_chats_with_active marks the current session server-side" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/work/alpha"))? == 1
+        assert blood_vibe.store.create_session(make_session("s-1", "p-1", "Hello world", "gpt"))? == 1
+        assert blood_vibe.store.create_session(make_session("s-2", "p-1", "Other chat", "gpt"))? == 1
+
+        let html: str = render_rail_chats_with_active("p-1", false, "s-2")?
+        assert html.contains("rail-chat-row is-active")
+        assert html.split("rail-chat-row is-active").len() == 2u64
     }
 }
 
@@ -417,10 +481,12 @@ test "render_session_stage offers registered models and Auto-title in session se
 
         let html: str = render_session_settings_modal("s-1")?
         assert html.contains("hx-post=\"/sessions/s-1/model\"")
+        assert html.contains("data-autosubmit=\"false\"")
         assert html.contains("name=\"model_ref\"")
         assert html.contains("model-picker-search")
         assert html.contains("data-value=\"prov-1::gpt-4o\"")
         assert html.contains("GPT-4o")
+        assert html.contains("Save Model")
         assert html.contains("hx-post=\"/sessions/s-1/autotitle\"")
         assert html.contains("Auto-title")
     }
@@ -470,6 +536,8 @@ test "render_alerts_drawer lists alerts and app-wide pending approvals" {
         assert html.contains("build done")
         assert html.contains("hx-post=\"/alerts/read-all\"")
         assert html.contains("tool-pill")
+        assert html.contains("drawer-item-title")
+        assert !html.contains("message-content")
         assert html.contains("src/main.blood")
         assert html.contains("View in chat")
         assert html.contains("hx-get=\"/sessions/s-1\"")
@@ -596,6 +664,8 @@ test "render_settings_models_modal renders roles, registered models, and the mod
         assert html.contains("Session Title")
         assert html.contains("hx-post=\"/settings/roles\"")
         assert html.contains("data-autosubmit=\"true\"")
+        assert html.contains("Saves automatically")
+        assert !html.contains(">Save</button>")
         assert html.contains("name=\"model_ref\"")
         assert html.contains("model-picker-search")
         assert html.contains("data-value=\"prov-1::gpt-4o\"")
@@ -626,14 +696,31 @@ test "render_settings_models_modal renders roles, registered models, and the mod
 }
 
 test "render_add_project_modal closes and refreshes the projects rail" {
-    let html: str = render_add_project_modal()
-    assert html.contains("hx-post=\"/projects\"")
-    assert html.contains("hx-on::after-request=\"document.getElementById('modal-root').innerHTML=''\"")
-    assert html.contains("name=\"root_path\" value=\"\"")
-    assert html.contains("cmd.exe")
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        let html: str = render_add_project_modal()?
+        assert html.contains("hx-post=\"/projects\"")
+        assert html.contains("hx-on::after-request=\"document.getElementById('modal-root').innerHTML=''\"")
+        assert html.contains("name=\"root_path\" value=\"\"")
+        assert html.contains("placeholder=\"cmd.exe (Windows) or sh (Linux)\"")
+        assert !html.contains("value=\"cmd.exe\"")
 
-    let defaulted: str = render_add_project_modal_with_default("/work/default")
-    assert defaulted.contains("name=\"root_path\" value=\"/work/default\"")
+        let defaulted: str = render_add_project_modal_with_default("/work/default")?
+        assert defaulted.contains("name=\"root_path\" value=\"/work/default\"")
+    }
+}
+
+test "render_add_project_modal offers a model picker once models exist" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_provider(make_provider("prov-1", "OpenRouter", "sk-secret"))? == 1
+        assert blood_vibe.store.create_model(make_model("model-1", "prov-1", "gpt-4o", "GPT-4o"))? == 1
+
+        let html: str = render_add_project_modal()?
+        assert html.contains("name=\"model_ref\"")
+        assert html.contains("data-value=\"prov-1::gpt-4o\"")
+        assert !html.contains("name=\"default_model\"")
+    }
 }
 
 test "render_session_stage renders a tool pill for an assistant turn that only called tools" {
@@ -668,7 +755,8 @@ test "render_move_project_modal offers existing and new project forms" {
         assert html.contains("value=\"p-2\"")
         assert html.contains("name=\"new_project_name\"")
         assert html.contains("name=\"new_project_root\" value=\"/work/default\"")
-        assert html.contains("name=\"new_project_shell\" value=\"cmd.exe\"")
+        assert html.contains("name=\"new_project_shell\" placeholder=\"cmd.exe (Windows) or sh (Linux)\"")
+        assert !html.contains("name=\"new_project_shell\" value=\"cmd.exe\"")
         assert html.contains("Create &amp; Move")
 
         let missing: str = render_move_project_modal("nope")?
@@ -740,7 +828,11 @@ test "render_project_settings_modal includes stored and disk project skills" {
         )?
 
         let html: str = render_project_settings_modal("p-1")?
+        assert html.contains("Project Details")
         assert html.contains("Project Skills")
+        assert html.contains("Lifecycle")
+        assert html.contains("id=\"project-settings-form\"")
+        assert html.contains("form=\"project-settings-form\"")
         assert html.contains("Stored Skill")
         assert html.contains("Disk Skill")
         assert html.contains("From disk")
@@ -754,6 +846,14 @@ test "render_project_settings_modal includes stored and disk project skills" {
         assert html.contains(">Disable</button>")
         assert html.contains("hx-post=\"/skills/skill-project/delete\"")
         assert html.contains("hx-post=\"/projects/p-1/delete\" hx-target=\"#rail-content\" hx-confirm=")
+        // One and only one scroll container: no stacked `.modal-body` siblings.
+        assert html.split("<div class=\"modal-body\">").len() == 2u64
+        assert !html.contains("class=\"modal-body\"><div class=\"card-actions\">")
+
+        let saved: str = render_project_settings_modal_saved("p-1")?
+        assert saved.contains("saved-notice")
+        assert saved.contains(">Saved</p>")
+        assert !html.contains("saved-notice")
     }
 }
 
