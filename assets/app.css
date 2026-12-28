@@ -1440,16 +1440,21 @@ pre {
 }
 
 .model-picker-list {
+  /* Options must never flex-shrink. This list is a flex column capped by
+     max-height, so a shrunk row ends up shorter than its own text and the
+     labels overlap the row beneath. Keep natural row heights and scroll. */
   max-height: 220px;
   overflow-y: auto;
   overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-height: 0;
   scrollbar-width: thin;
 }
 
 .model-picker-option {
+  flex: 0 0 auto;
   width: 100%;
   text-align: left;
   padding: 7px 9px;
