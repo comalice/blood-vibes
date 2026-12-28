@@ -177,6 +177,29 @@ pub struct Skill {
 /// `fingerprint`; repeated occurrences bump `occurrences` and `last_seen_at`
 /// instead of inserting a second row. `reported` is 0/1 and `issue_url` is the
 /// remote tracker URL when a crash report was accepted.
+/// One user message queued while a session is busy streaming. Messages are
+/// delivered in `created_at ASC, id ASC` (FIFO) order.
+@derive(Eq, Show, sql.Row)
+pub struct QueuedMessage {
+    pub id: str
+    pub session_id: str
+    pub content: str
+    pub created_at: i64
+}
+
+/// The live streaming state of one session: whether a turn is active, the
+/// current status line, the text accumulated so far, and whether the user asked
+/// to cancel. `active` and `cancel_requested` are 0/1.
+@derive(Eq, Show, sql.Row)
+pub struct SessionStream {
+    pub session_id: str
+    pub active: i64
+    pub status_text: str
+    pub partial_text: str
+    pub cancel_requested: i64
+    pub updated_at: i64
+}
+
 @derive(Eq, Show, sql.Row)
 pub struct ErrorEvent {
     pub id: str
@@ -239,6 +262,22 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
             tool_calls_json TEXT NOT NULL DEFAULT '',
             tool_call_id TEXT NOT NULL DEFAULT '',
             created_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS queued_messages (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS session_streams (
+            session_id TEXT PRIMARY KEY,
+            active INTEGER NOT NULL DEFAULT 0,
+            status_text TEXT NOT NULL DEFAULT '',
+            partial_text TEXT NOT NULL DEFAULT '',
+            cancel_requested INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS jobs (
@@ -651,6 +690,102 @@ pub fn delete_message(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
 
 pub fn delete_messages_by_session(session_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.exec("DELETE FROM messages WHERE session_id = ?", [sql.text(session_id)])?
+}
+
+// ---------------------------------------------------------------------------
+// Queued user messages
+// ---------------------------------------------------------------------------
+
+/// Appends one queued user message, ordered by `now_ms` and then its id.
+pub fn enqueue_message(id: str, session_id: str, content: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO queued_messages(id, session_id, content, created_at) VALUES(?, ?, ?, ?)",
+        [sql.text(id), sql.text(session_id), sql.text(content), sql.int(now_ms)],
+    )?
+}
+
+/// Every message queued for `session_id`, oldest first.
+pub fn list_queued_messages(session_id: str) -> Vec<QueuedMessage> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<QueuedMessage>(
+        "SELECT id, session_id, content, created_at FROM queued_messages WHERE session_id = ? ORDER BY created_at ASC, id ASC",
+        [sql.text(session_id)],
+    )?
+}
+
+/// Removes and returns the oldest queued message for `session_id`, if any.
+pub fn pop_next_queued_message(session_id: str) -> Option<QueuedMessage> needs { sql.Db } fails { sql.Error } {
+    let next: Option<QueuedMessage> = sql.query_opt<QueuedMessage>(
+        "SELECT id, session_id, content, created_at FROM queued_messages WHERE session_id = ? ORDER BY created_at ASC, id ASC LIMIT 1",
+        [sql.text(session_id)],
+    )?
+    if next is .Some(msg) {
+        let _ = delete_queued_message(msg.id.clone())?
+        return .Some(msg)
+    }
+    .None
+}
+
+pub fn delete_queued_message(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM queued_messages WHERE id = ?", [sql.text(id)])?
+}
+
+// ---------------------------------------------------------------------------
+// Session streams
+// ---------------------------------------------------------------------------
+
+/// Marks `session_id` as actively streaming `status_text`, clearing any partial
+/// text and cancel request from an earlier turn.
+pub fn start_session_stream(session_id: str, status_text: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO session_streams(session_id, active, status_text, partial_text, cancel_requested, updated_at) VALUES(?, 1, ?, '', 0, ?) ON CONFLICT(session_id) DO UPDATE SET active = 1, status_text = excluded.status_text, partial_text = '', cancel_requested = 0, updated_at = excluded.updated_at",
+        [sql.text(session_id), sql.text(status_text), sql.int(now_ms)],
+    )?
+}
+
+/// Replaces the status line, optionally discarding the accumulated text.
+pub fn update_session_stream_status(session_id: str, status_text: str, reset_text: bool, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    if reset_text {
+        sql.exec(
+            "UPDATE session_streams SET status_text = ?, partial_text = '', updated_at = ? WHERE session_id = ?",
+            [sql.text(status_text), sql.int(now_ms), sql.text(session_id)],
+        )?
+    } else {
+        sql.exec(
+            "UPDATE session_streams SET status_text = ?, updated_at = ? WHERE session_id = ?",
+            [sql.text(status_text), sql.int(now_ms), sql.text(session_id)],
+        )?
+    }
+}
+
+/// Appends one token delta to the stream's accumulated text.
+pub fn append_session_stream_text(session_id: str, delta: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE session_streams SET partial_text = partial_text || ?, updated_at = ? WHERE session_id = ?",
+        [sql.text(delta), sql.int(now_ms), sql.text(session_id)],
+    )?
+}
+
+/// Asks the streaming turn for `session_id` to stop as soon as it can.
+pub fn request_session_stream_cancel(session_id: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE session_streams SET cancel_requested = 1, updated_at = ? WHERE session_id = ?",
+        [sql.int(now_ms), sql.text(session_id)],
+    )?
+}
+
+/// Ends the streaming turn for `session_id`, clearing every live column.
+pub fn finish_session_stream(session_id: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE session_streams SET active = 0, status_text = '', partial_text = '', cancel_requested = 0, updated_at = ? WHERE session_id = ?",
+        [sql.int(now_ms), sql.text(session_id)],
+    )?
+}
+
+pub fn get_session_stream(session_id: str) -> Option<SessionStream> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<SessionStream>(
+        "SELECT session_id, active, status_text, partial_text, cancel_requested, updated_at FROM session_streams WHERE session_id = ?",
+        [sql.text(session_id)],
+    )?
 }
 
 // ---------------------------------------------------------------------------

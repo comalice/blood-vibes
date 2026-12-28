@@ -969,3 +969,81 @@ test "skills crud enable disable and scope queries" {
         assert delete_skill("sk-global")? == 0
     }
 }
+
+// ---------------------------------------------------------------------------
+// Queued user messages
+// ---------------------------------------------------------------------------
+
+test "queued messages pop in FIFO order and delete individually" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        assert list_queued_messages("s-1")?.len() == 0u64
+        assert pop_next_queued_message("s-1")? is .None
+
+        assert enqueue_message("q-b", "s-1", "second", 20i64)? == 1
+        assert enqueue_message("q-a", "s-1", "first", 10i64)? == 1
+        assert enqueue_message("q-c", "s-1", "third", 20i64)? == 1
+        assert enqueue_message("q-other", "s-2", "elsewhere", 5i64)? == 1
+
+        let queued: Vec<QueuedMessage> = list_queued_messages("s-1")?
+        assert queued.len() == 3u64
+        assert queued[0].id == "q-a" && queued[0].content == "first"
+        assert queued[1].id == "q-b"
+        assert queued[2].id == "q-c"
+        assert list_queued_messages("s-2")?.len() == 1u64
+
+        assert pop_next_queued_message("s-1")? is .Some(first) && first.id == "q-a" && first.content == "first"
+        assert list_queued_messages("s-1")?.len() == 2u64
+        assert pop_next_queued_message("s-1")? is .Some(second) && second.id == "q-b"
+        assert list_queued_messages("s-1")?.len() == 1u64
+
+        assert delete_queued_message("q-c")? == 1
+        assert delete_queued_message("q-c")? == 0
+        assert pop_next_queued_message("s-1")? is .None
+        assert list_queued_messages("s-2")?.len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session streams
+// ---------------------------------------------------------------------------
+
+test "session stream tracks start append cancel and finish" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        assert get_session_stream("s-1")? is .None
+        assert append_session_stream_text("s-1", "ignored", 1i64)? == 0
+        assert request_session_stream_cancel("s-1", 1i64)? == 0
+
+        assert start_session_stream("s-1", "Thinking", 10i64)? == 1
+        assert get_session_stream("s-1")? is .Some(stream) && stream.active == 1 && stream.status_text == "Thinking" && stream.partial_text == "" && stream.cancel_requested == 0 && stream.updated_at == 10
+
+        assert append_session_stream_text("s-1", "Hel", 11i64)? == 1
+        assert append_session_stream_text("s-1", "lo", 12i64)? == 1
+        assert get_session_stream("s-1")? is .Some(stream) && stream.partial_text == "Hello" && stream.updated_at == 12
+
+        assert update_session_stream_status("s-1", "Calling tools", false, 13i64)? == 1
+        assert get_session_stream("s-1")? is .Some(stream) && stream.status_text == "Calling tools" && stream.partial_text == "Hello"
+
+        assert update_session_stream_status("s-1", "Retrying", true, 14i64)? == 1
+        assert get_session_stream("s-1")? is .Some(stream) && stream.status_text == "Retrying" && stream.partial_text == ""
+
+        assert request_session_stream_cancel("s-1", 15i64)? == 1
+        assert get_session_stream("s-1")? is .Some(stream) && stream.cancel_requested == 1 && stream.active == 1
+
+        // Restarting clears the previous cancel request and accumulated text.
+        assert append_session_stream_text("s-1", "stale", 16i64)? == 1
+        assert start_session_stream("s-1", "Streaming", 17i64)? == 1
+        assert get_session_stream("s-1")? is .Some(stream) && stream.active == 1 && stream.status_text == "Streaming" && stream.partial_text == "" && stream.cancel_requested == 0 && stream.updated_at == 17
+
+        assert append_session_stream_text("s-1", "Done", 18i64)? == 1
+        assert finish_session_stream("s-1", 19i64)? == 1
+        assert get_session_stream("s-1")? is .Some(stream) && stream.active == 0 && stream.status_text == "" && stream.partial_text == "" && stream.cancel_requested == 0 && stream.updated_at == 19
+
+        // Finishing an unknown session changes nothing.
+        assert finish_session_stream("missing", 20i64)? == 0
+        assert get_session_stream("missing")? is .None
+    }
+}

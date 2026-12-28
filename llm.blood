@@ -139,6 +139,8 @@ priv struct WireChatRequest {
     prompt_cache_key: str = ""
     @std.Json(omit_empty: true)
     tools: Vec<WireTool> = []
+    @std.Json(omit_empty: true)
+    stream: Option<bool> = .None
 }
 
 priv fn to_wire_message(m: ChatMsg, cache_system_prompt: bool) -> WireMessage {
@@ -196,6 +198,34 @@ pub fn build_chat_request_json_for_provider(
     tools: Vec<ToolSpec>,
     session_id: str,
 ) -> str {
+    build_chat_request_json_with_stream(base_url, model, messages, tools, session_id, false)
+}
+
+/// Builds the same request as [[build_chat_request_json_for_provider]] with
+/// `"stream": true`, asking the provider for Server-Sent Events.
+pub fn build_chat_request_json_for_provider_stream(
+    base_url: str,
+    model: str,
+    messages: Vec<ChatMsg>,
+    tools: Vec<ToolSpec>,
+    session_id: str,
+) -> str {
+    build_chat_request_json_with_stream(base_url, model, messages, tools, session_id, true)
+}
+
+/// Builds a streaming request body without provider-specific cache knobs.
+pub fn build_chat_request_json_stream(model: str, messages: Vec<ChatMsg>, tools: Vec<ToolSpec>) -> str {
+    build_chat_request_json_with_stream("", model, messages, tools, "", true)
+}
+
+priv fn build_chat_request_json_with_stream(
+    base_url: str,
+    model: str,
+    messages: Vec<ChatMsg>,
+    tools: Vec<ToolSpec>,
+    session_id: str,
+    stream: bool,
+) -> str {
     let openrouter: bool = base_url.contains("openrouter.ai")
     let cache_system_prompt: bool = openrouter && (
         model.starts_with("anthropic/") || model.starts_with("~anthropic/")
@@ -224,6 +254,7 @@ pub fn build_chat_request_json_for_provider(
         messages: wire_messages,
         prompt_cache_key,
         tools: wire_tools,
+        stream: if stream { .Some(true) } else { .None },
     }
     std.json.encode<WireChatRequest>(request)
 }
@@ -286,6 +317,70 @@ priv struct ApiErrorEnvelope {
 priv struct ApiResponse {
     choices: Vec<ApiChoice> = []
     usage: ApiUsage = ApiUsage {}
+}
+
+// ---------------------------------------------------------------------------
+// Streaming (Server-Sent Events) wire model
+// ---------------------------------------------------------------------------
+
+/// The `function` object of one incrementally streamed tool call. Both fields
+/// arrive split across chunks: `name` once, `arguments` a string fragment at a
+/// time.
+@derive(std.Json)
+priv struct StreamToolFunction {
+    name: str = ""
+    arguments: str = ""
+}
+
+/// One `delta.tool_calls` entry. `index` identifies the call this fragment
+/// belongs to; `id` and `function.name` arrive with the first fragment and
+/// every later fragment only extends `function.arguments`.
+@derive(std.Json)
+priv struct StreamToolCallDelta {
+    index: u64 = 0
+    id: str = ""
+    function: StreamToolFunction = StreamToolFunction {}
+}
+
+/// The partial assistant message carried by one streamed chunk.
+@derive(std.Json)
+priv struct StreamDelta {
+    role: str = ""
+    content: Option<str> = Option<str>.None
+    tool_calls: Vec<StreamToolCallDelta> = []
+}
+
+/// One `choices` entry of a streamed chunk.
+@derive(std.Json)
+priv struct StreamChoice {
+    index: u64 = 0
+    delta: StreamDelta = StreamDelta {}
+    finish_reason: Option<str> = Option<str>.None
+}
+
+/// One `data:` JSON payload of a Chat Completions event stream.
+@derive(std.Json)
+priv struct StreamChunk {
+    choices: Vec<StreamChoice> = []
+    usage: Option<ApiUsage> = Option<ApiUsage>.None
+}
+
+/// One assistant tool call accumulated from streamed deltas, in `index` order.
+priv struct StreamToolCall {
+    priv id: str = ""
+    priv name: str = ""
+    priv arguments: str = ""
+}
+
+/// The reply being assembled from SSE chunks.
+priv struct StreamAccumulator {
+    priv content: str = ""
+    priv tools: Vec<StreamToolCall> = []
+    priv finish_reason: str = ""
+    priv prompt_tokens: i64 = 0
+    priv completion_tokens: i64 = 0
+    priv cached_prompt_tokens: i64 = 0
+    priv cache_write_tokens: i64 = 0
 }
 
 /// Parses an OpenAI/OpenRouter Chat Completions JSON body.
@@ -431,22 +526,7 @@ pub fn chat_complete_with_session(
         tools,
         session_id.clone(),
     )
-    let bearer: Option<str> = if provider.api_key.is_empty() {
-        .None
-    } else {
-        .Some(provider.api_key.clone())
-    }
-    let headers: Vec<(str, str)> = [("X-Title", "blood-vibe")]
-    if !session_id.is_empty() {
-        if provider.base_url.contains("openrouter.ai") {
-            headers.push(("x-session-id", session_id.clone()))
-        }
-        if provider.base_url.contains("api.openai.com") {
-            headers.push(("session_id", session_id.clone()))
-            headers.push(("x-session-affinity", session_id.clone()))
-        }
-    }
-    let options: http.RequestOptions = http.RequestOptions { bearer, headers }
+    let options: http.RequestOptions = chat_session_options(provider, session_id, false)
 
     let response: http.ClientResponse = try {
         http.Client.post(url, http.ClientBody.Json { data: body }, options)?
@@ -465,6 +545,260 @@ pub fn chat_complete_with_session(
         err => fail LlmError.BadResponse(http.ClientError.describe(err)),
     }
     parse_chat_response_json(response_body)?
+}
+
+/// The session-affine request options every Chat Completions call sends.
+///
+/// Always announces `X-Title: blood-vibe`; OpenRouter receives `x-session-id`
+/// and OpenAI its affinity headers. `event_stream` additionally asks for
+/// Server-Sent Events with `Accept: text/event-stream`.
+priv fn chat_session_options(provider: ProviderConfig, session_id: str, event_stream: bool) -> http.RequestOptions {
+    let bearer: Option<str> = if provider.api_key.is_empty() {
+        .None
+    } else {
+        .Some(provider.api_key.clone())
+    }
+    let headers: Vec<(str, str)> = [("X-Title", "blood-vibe")]
+    if event_stream {
+        headers.push(("Accept", "text/event-stream"))
+    }
+    if !session_id.is_empty() {
+        if provider.base_url.contains("openrouter.ai") {
+            headers.push(("x-session-id", session_id.clone()))
+        }
+        if provider.base_url.contains("api.openai.com") {
+            headers.push(("session_id", session_id.clone()))
+            headers.push(("x-session-affinity", session_id.clone()))
+        }
+    }
+    http.RequestOptions { bearer, headers }
+}
+
+/// Builds the streaming `POST /chat/completions` request for one session.
+priv fn chat_stream_request(
+    provider: ProviderConfig,
+    model: str,
+    messages: Vec<ChatMsg>,
+    tools: Vec<ToolSpec>,
+    session_id: str,
+) -> http.ClientRequest fails { LlmError } {
+    let url: str = chat_completions_url(provider.base_url.clone())
+    let body: str = build_chat_request_json_for_provider_stream(
+        provider.base_url.clone(),
+        model,
+        messages,
+        tools,
+        session_id.clone(),
+    )
+    let options: http.RequestOptions = chat_session_options(provider, session_id, true)
+    let request: http.ClientRequest = http.ClientRequest.post(url).with_json_body(body)
+    try {
+        request.with_options(options)?
+    } catch {
+        _ => fail LlmError.BadUrl("request headers could not be formed"),
+    }
+}
+
+/// Reads a response body to its end and decodes it as UTF-8 text.
+priv fn chat_read_all_text(mut body: http.BodyHandle) -> str needs { http.Client } fails { LlmError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut body, 4096u64)?
+        } catch {
+            err => fail LlmError.Http(http.ClientError.describe(err)),
+        }
+        let http.ClientBodyChunk { data, done } = chunk
+        out.push_bytes(data.view_of())
+        if done {
+            break
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        _ => fail LlmError.BadResponse("response body is not UTF-8"),
+    }
+}
+
+/// Appends one streamed tool-call fragment to the call identified by `index`.
+priv fn stream_accumulate_tool_call(mut tools: Vec<StreamToolCall>, delta: StreamToolCallDelta) {
+    let index: u64 = delta.index
+    while tools.len() <= index {
+        tools.push(StreamToolCall {})
+    }
+    let current: StreamToolCall = tools.get_cloned(index) ?? StreamToolCall {}
+    let next_id: str = if delta.id.is_empty() { current.id.clone() } else { delta.id.clone() }
+    let next_name: str = if delta.function.name.is_empty() { current.name.clone() } else { delta.function.name.clone() }
+    let next_arguments: str = current.arguments.clone()
+    std.text.push(mut next_arguments, delta.function.arguments)
+    tools.set(index, StreamToolCall {
+        id: next_id,
+        name: next_name,
+        arguments: next_arguments,
+    }) ?? ()
+}
+
+/// Folds one decoded chunk into `acc`, forwarding each non-empty text delta to
+/// `on_delta`. Returns `false` when the caller asked to cancel.
+priv fn stream_accumulate_chunk(mut acc: StreamAccumulator, chunk: StreamChunk, on_delta: |str| -> bool) -> bool {
+    if chunk.usage is .Some(usage) {
+        acc.prompt_tokens = usage.prompt_tokens
+        acc.completion_tokens = usage.completion_tokens
+        let (cached, written) = cached_token_usage(usage)
+        acc.cached_prompt_tokens = cached
+        acc.cache_write_tokens = written
+    }
+    let keep: bool = true
+    for choice in chunk.choices {
+        if choice.finish_reason is .Some(reason) {
+            acc.finish_reason = reason.clone()
+        }
+        if choice.delta.content is .Some(text) {
+            if !text.is_empty() {
+                std.text.push(mut acc.content, text)
+                if !on_delta(text) {
+                    keep = false
+                    break
+                }
+            }
+        }
+        for call in choice.delta.tool_calls {
+            stream_accumulate_tool_call(mut acc.tools, call)
+        }
+    }
+    keep
+}
+
+/// Handles one SSE event. Returns `false` when streaming should stop (the
+/// `[DONE]` sentinel or a cancelled callback); empty frames are ignored.
+priv fn stream_handle_event(
+    event: http.SseEvent,
+    mut acc: StreamAccumulator,
+    on_delta: |str| -> bool,
+) -> bool fails { LlmError } {
+    let data: str = event.data.trim()
+    if data.is_empty() {
+        return true
+    }
+    if data == "[DONE]" {
+        return false
+    }
+    let chunk: StreamChunk = try {
+        std.json.decode<StreamChunk>(data)?
+    } catch {
+        _ => fail LlmError.BadResponse("stream chunk is not a Chat Completions chunk"),
+    }
+    stream_accumulate_chunk(mut acc, chunk, on_delta)
+}
+
+/// Turns the assembled stream state into the same [[ChatResponse]] a buffered
+/// call returns, so callers can handle both identically.
+priv fn stream_response_from(move acc: StreamAccumulator) -> ChatResponse {
+    let StreamAccumulator {
+        content,
+        tools,
+        finish_reason,
+        prompt_tokens,
+        completion_tokens,
+        cached_prompt_tokens,
+        cache_write_tokens,
+    } = move acc
+    let calls: Vec<ToolCall> = []
+    for i in 0..tools.len() {
+        let slot: StreamToolCall = tools.get_cloned(i) ?? StreamToolCall {}
+        calls.push(ToolCall {
+            id: slot.id.clone(),
+            name: slot.name.clone(),
+            arguments_json: slot.arguments.clone(),
+        })
+    }
+    ChatResponse {
+        content,
+        tool_calls: calls,
+        finish_reason,
+        prompt_tokens,
+        completion_tokens,
+        cached_prompt_tokens,
+        cache_write_tokens,
+    }
+}
+
+/// Sends one session-affine Chat Completions request with `"stream": true`,
+/// forwarding every incremental text delta to `on_delta` and returning the
+/// fully assembled reply.
+///
+/// Servers answering `text/event-stream` are read chunk by chunk through
+/// [[http.SseParser]]: `choices[0].delta.content` becomes an `on_delta` call,
+/// incremental `choices[0].delta.tool_calls` fragments are concatenated by
+/// `index`, and `finish_reason`/`usage` are captured when present. The body
+/// handle is always closed, including on cancellation and failure.
+///
+/// A non-2xx status fails `LlmError.ApiError` with the error body. A provider
+/// that ignores streaming and answers plain JSON is buffered, parsed with
+/// [[parse_chat_response_json]], and its whole content is delivered to
+/// `on_delta` once. Returning `false` from `on_delta` stops the read early and
+/// returns the text assembled so far.
+pub fn chat_complete_stream(
+    provider: ProviderConfig,
+    model: str,
+    messages: Vec<ChatMsg>,
+    tools: Vec<ToolSpec>,
+    session_id: str,
+    on_delta: |str| -> bool,
+) -> ChatResponse needs { http.Client } fails { LlmError } {
+    let request: http.ClientRequest = chat_stream_request(provider, model, messages, tools, session_id)?
+    let opened: http.OpenedResponse = try {
+        http.Client.open(request)?
+    } catch {
+        err => fail LlmError.Http(http.ClientError.describe(err)),
+    }
+    let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    if status < 200u16 || status >= 300u16 {
+        let detail: str = chat_read_all_text(mut body)?
+        fail LlmError.ApiError(status, detail)
+    }
+
+    let content_type: str = headers.get("Content-Type") ?? ""
+    if !content_type.contains("text/event-stream") {
+        let payload: str = chat_read_all_text(mut body)?
+        let response: ChatResponse = parse_chat_response_json(payload)?
+        if !response.content.is_empty() {
+            let _ = on_delta(response.content.clone())
+        }
+        return response
+    }
+
+    let parser: http.SseParser = http.SseParser.new()
+    let acc: StreamAccumulator = StreamAccumulator {}
+    let cancelled: bool = false
+    loop {
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut body, 4096u64)?
+        } catch {
+            err => fail LlmError.Http(http.ClientError.describe(err)),
+        }
+        let http.ClientBodyChunk { data, done } = chunk
+        let at: u64 = 0u64
+        loop {
+            let next: Option<http.SseEvent> = try {
+                parser.step(data.view_of(), mut at)?
+            } catch {
+                _ => fail LlmError.BadResponse("malformed SSE stream"),
+            }
+            let .Some(event) = next else { break }
+            if !stream_handle_event(event, mut acc, on_delta)? {
+                cancelled = true
+                break
+            }
+        }
+        if done || cancelled {
+            break
+        }
+    }
+    stream_response_from(move acc)
 }
 
 // ---------------------------------------------------------------------------
