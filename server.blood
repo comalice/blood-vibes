@@ -71,6 +71,7 @@ priv const WORKSPACE_FILES: u32 = 62u32
 priv const WORKSPACE_RUNS: u32 = 63u32
 priv const WORKSPACE_MEMORY: u32 = 64u32
 priv const BUG_REPORT: u32 = 65u32
+priv const PROJECT_CREATE_DIR: u32 = 66u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
@@ -81,6 +82,19 @@ priv struct StoredToolCall {
 
 priv fn ok_html(body: str) -> http.Response {
     blood_vibe.html_response(200u16, body)
+}
+
+/// Renders an out-of-band error toast that HTMX swaps into `#bv-toast`.
+priv fn error_toast_oob(message: str) -> str {
+    let safe: str = blood_vibe.escape_html(message)
+    "<div id=\"bv-toast\" class=\"bv-toast is-error is-visible\" role=\"status\" aria-live=\"polite\" hx-swap-oob=\"outerHTML\">${safe}</div>"
+}
+
+/// Builds an HTML error response carrying the (escaped) human-readable reason
+/// so the client `htmx:responseError` handler can surface the actual cause.
+priv fn error_response(status: u16, message: str) -> http.Response {
+    let safe_message: str = blood_vibe.escape_html(message)
+    blood_vibe.html_response(status, safe_message)
 }
 
 priv fn new_id(prefix: str, now_ns: i64) -> str {
@@ -671,9 +685,9 @@ priv fn autotitle_session(session_id: str, now_ms: i64) -> http.Response
             [],
         )?
     } catch {
-        _ => return autotitle_notice_response(
+        err => return autotitle_notice_response(
             session.clone(),
-            "Auto-title failed. Check the Session Title model settings and try again.",
+            "Auto-title failed: ${sanitize_report_text(std.text.show(err))}. Check the Session Title model settings and try again.",
             now_ms,
         )?,
     }
@@ -765,15 +779,19 @@ priv fn launch_workflow(req: http.Request, now_ns: i64, now_ms: i64) -> http.Res
     } else {
         context
     }
-    let run: blood_vibe.store.WorkflowRun = blood_vibe.runs.workflow_launch(
-        new_id("workflow", now_ns),
-        project_id,
-        session_id,
-        definition_json,
-        initial_context,
-        form_value(form, "wake_prompt"),
-        now_ms,
-    )?
+    let run: blood_vibe.store.WorkflowRun = try {
+        blood_vibe.runs.workflow_launch(
+            new_id("workflow", now_ns),
+            project_id,
+            session_id,
+            definition_json,
+            initial_context,
+            form_value(form, "wake_prompt"),
+            now_ms,
+        )?
+    } catch {
+        err => return error_response(400u16, "Workflow error: ${std.text.show(err)}"),
+    }
     ok_html(blood_vibe.ui.render_workflow_drawer(run.id.clone())?)
 }
 
@@ -794,7 +812,11 @@ priv fn step_workflow(run_id: str, now_ms: i64) -> http.Response
             shell = p.default_shell.clone()
         }
     }
-    let _ = blood_vibe.runs.workflow_step(run_id.clone(), project_root, shell, now_ms)?
+    let _ = try {
+        blood_vibe.runs.workflow_step(run_id.clone(), project_root, shell, now_ms)?
+    } catch {
+        err => return error_response(400u16, "Workflow error: ${std.text.show(err)}"),
+    }
     ok_html(blood_vibe.ui.render_workflow_drawer(run_id)?)
 }
 
@@ -802,19 +824,25 @@ priv fn send_workflow_event(run_id: str, event: str, now_ms: i64) -> http.Respon
     needs { sql.Db }
     fails { sql.Error, blood_vibe.runs.RunsError }
 {
-    let _ = blood_vibe.runs.workflow_send_event(run_id.clone(), event, now_ms)?
+    let _ = try {
+        blood_vibe.runs.workflow_send_event(run_id.clone(), event, now_ms)?
+    } catch {
+        err => return error_response(400u16, "Workflow error: ${std.text.show(err)}"),
+    }
     ok_html(blood_vibe.ui.render_workflow_drawer(run_id)?)
 }
 
-/// Reads a job's captured log from disk, tolerating missing files and bad UTF-8.
-priv fn read_job_log(log_path: str) -> str needs { std.sys.Fs } {
+/// Reads a job's captured log from disk. Returns `(ok, text)` so callers can
+/// surface a real read failure instead of silently substituting an empty log.
+priv fn read_job_log(log_path: str) -> (bool, str) needs { std.sys.Fs } {
     if log_path.is_empty() {
-        return "".clone()
+        return (true, "".clone())
     }
     try {
-        std.sys.Fs.read_text(log_path.clone())?
+        (true, std.sys.Fs.read_text(log_path.clone())?)
     } catch {
-        _ => "".clone(),
+        std.sys.IoError { path, .. } => (false, "Could not read job log: ${path}"),
+        std.Malformed { .. } => (false, "Could not read job log: ${log_path}"),
     }
 }
 
@@ -837,9 +865,13 @@ priv fn job_drawer(job_id: str) -> http.Response needs { sql.Db, std.sys.Fs } fa
             out.push("<div class=\"drawer-subheader\"><h3 class=\"drawer-title\">${blood_vibe.escape_html(job.group_name)}</h3><span class=\"badge\">${blood_vibe.ui.human_status(job.status)}</span></div>")
             out.push("<div class=\"field\"><span class=\"field-label\">Command</span><pre class=\"code-block\">${blood_vibe.escape_html(job.argv_json)}</pre></div>")
             out.push("<div class=\"field\"><span class=\"field-label\">Working directory</span><pre class=\"code-block\">${blood_vibe.escape_html(job.cwd)}</pre></div>")
-            let log_content: str = read_job_log(job.log_path.clone())
-            let display_log: str = if log_content.is_empty() { "(no log output yet)".clone() } else { log_content }
-            out.push("<div class=\"field\"><span class=\"field-label\">Log</span><pre class=\"code-block\">${blood_vibe.escape_html(display_log)}</pre></div>")
+            let (log_ok, log_content): (bool, str) = read_job_log(job.log_path.clone())
+            if !log_ok {
+                out.push("<div class=\"error-banner\"><strong>${blood_vibe.escape_html(log_content)}</strong></div>")
+            } else {
+                let display_log: str = if log_content.is_empty() { "(no log output yet)".clone() } else { log_content }
+                out.push("<div class=\"field\"><span class=\"field-label\">Log</span><pre class=\"code-block\">${blood_vibe.escape_html(display_log)}</pre></div>")
+            }
             out.push("<p class=\"muted\">Exit code: ${job.exit_code}</p>")
             if running {
                 out.push("<button type=\"button\" class=\"button button-small button-danger\" hx-post=\"/jobs/${safe_id}/cancel\" hx-target=\"#center-stage\">Stop job</button>")
@@ -855,7 +887,11 @@ priv fn cancel_job(job_id: str, now_ms: i64) -> http.Response
     needs { sql.Db, std.sys.Fs }
     fails { sql.Error, blood_vibe.runs.RunsError }
 {
-    let _ = blood_vibe.runs.job_cancel(job_id.clone(), now_ms)?
+    let _ = try {
+        blood_vibe.runs.job_cancel(job_id.clone(), now_ms)?
+    } catch {
+        err => return error_response(400u16, "Job error: ${std.text.show(err)}"),
+    }
     job_drawer(job_id)?
 }
 
@@ -1121,6 +1157,18 @@ priv fn route(
         }
         CREATE_PROJECT => {
             let form: Map<str, str> = request_form(req)?
+            let name: str = form_value(form, "name").trim()
+            let root_path: str = form_value(form, "root_path").trim()
+            if name.is_empty() || root_path.is_empty() {
+                return error_response(400u16, "Project name and folder path are required.")
+            }
+            if form_value(form, "create_dir") == "1" && !root_path.is_empty() {
+                let _made: () = try {
+                    std.sys.Fs.make_dir_all(root_path)?
+                } catch {
+                    std.sys.IoError { .. } => return error_response(400u16, "Could not create project folder: ${root_path}"),
+                }
+            }
             let shell: str = form_value(form, "default_shell")
             let default_shell: str = if shell.is_empty() {
                 if std.os.target() is .Windows { "cmd.exe".clone() } else { "sh".clone() }
@@ -1135,8 +1183,8 @@ priv fn route(
             }
             let project: blood_vibe.store.Project = blood_vibe.store.Project {
                 id: new_id("project", now_ns),
-                name: form_value(form, "name"),
-                root_path: form_value(form, "root_path"),
+                name: name.clone(),
+                root_path: root_path.clone(),
                 default_shell,
                 default_provider_id: provider_id,
                 default_model: model_id,
@@ -1146,6 +1194,19 @@ priv fn route(
             }
             let _ = blood_vibe.store.create_project(project.clone())?
             project_response_with_context(project.id)?
+        }
+        PROJECT_CREATE_DIR => {
+            let project_id: str = req.param(0u64) ?? ""
+            let found: Option<blood_vibe.store.Project> = blood_vibe.store.get_project(project_id.clone())?
+            let .Some(project) = found else {
+                return error_response(404u16, "Project not found.")
+            }
+            let _made: () = try {
+                std.sys.Fs.make_dir_all(project.root_path)?
+            } catch {
+                std.sys.IoError { .. } => return error_response(400u16, "Could not create project folder: ${project.root_path}"),
+            }
+            ok_html(blood_vibe.ui.render_files_stage(project_id)?)
         }
         SETTINGS => {
             let query: Map<str, str> = request_query(req)?
@@ -1169,6 +1230,11 @@ priv fn route(
         }
         CREATE_SKILL => {
             let form: Map<str, str> = request_form(req)?
+            let skill_name: str = form_value(form, "name").trim()
+            let skill_body: str = form_value(form, "body").trim()
+            if skill_name.is_empty() || skill_body.is_empty() {
+                return error_response(400u16, "Skill name and instructions body are required.")
+            }
             let scope: str = form_value(form, "scope")
             let picked_project_id: str = form_value(form, "project_id")
             let scope_id: str = if scope == "project" && !picked_project_id.is_empty() {
@@ -1180,9 +1246,9 @@ priv fn route(
                 id: new_id("skill", now_ns),
                 scope: scope.clone(),
                 scope_id: scope_id.clone(),
-                name: form_value(form, "name"),
+                name: skill_name.clone(),
                 description: form_value(form, "description"),
-                body: form_value(form, "body"),
+                body: skill_body.clone(),
                 enabled: 1i64,
                 created_at: now_ms,
                 updated_at: now_ms,
@@ -1241,10 +1307,15 @@ priv fn route(
         }
         CREATE_PROVIDER => {
             let form: Map<str, str> = request_form(req)?
+            let name: str = form_value(form, "name").trim()
+            let base_url: str = form_value(form, "base_url").trim()
+            if name.is_empty() || base_url.is_empty() {
+                return error_response(400u16, "Provider name and Base URL are required.")
+            }
             let provider: blood_vibe.store.Provider = blood_vibe.store.Provider {
                 id: new_id("provider", now_ns),
-                name: form_value(form, "name"),
-                base_url: form_value(form, "base_url"),
+                name: name.clone(),
+                base_url: base_url.clone(),
                 api_key: form_value(form, "api_key"),
                 default_model: "",
                 created_at: now_ms,
@@ -1263,7 +1334,7 @@ priv fn route(
             let provider_id: str = form_value(form, "provider_id")
             let model_id: str = form_value(form, "model_id")
             if provider_id.is_empty() || model_id.is_empty() {
-                return http.Response.status(400u16)
+                return error_response(400u16, "Please select a Provider and enter a Model ID.")
             }
             let model: blood_vibe.store.ModelEntry = blood_vibe.store.ModelEntry {
                 id: new_id("model", now_ns),
@@ -1454,11 +1525,16 @@ priv fn route(
         PROJECT_SAVE_SETTINGS => {
             let project_id: str = req.param(0u64) ?? ""
             let form: Map<str, str> = request_form(req)?
+            let name: str = form_value(form, "name").trim()
+            let root_path: str = form_value(form, "root_path").trim()
+            if name.is_empty() || root_path.is_empty() {
+                return error_response(400u16, "Project name and folder path are required.")
+            }
             let (provider_id, model_id) = parse_model_ref(form_value(form, "model_ref"))
             let updated: i64 = blood_vibe.store.update_project_settings(
                 project_id.clone(),
-                form_value(form, "name"),
-                form_value(form, "root_path"),
+                name.clone(),
+                root_path.clone(),
                 form_value(form, "default_shell"),
                 provider_id,
                 model_id,
@@ -1588,6 +1664,7 @@ priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
         b.add(http.Method.Get, "/projects/{id}", PROJECT_STAGE)?
         b.add(http.Method.Get, "/projects/{id}/settings", PROJECT_SETTINGS)?
         b.add(http.Method.Post, "/projects/{id}/settings", PROJECT_SAVE_SETTINGS)?
+        b.add(http.Method.Post, "/projects/{id}/create-dir", PROJECT_CREATE_DIR)?
         b.add(http.Method.Post, "/projects/{id}/archive", PROJECT_ARCHIVE)?
         b.add(http.Method.Post, "/projects/{id}/unarchive", PROJECT_UNARCHIVE)?
         b.add(http.Method.Post, "/projects/{id}/delete", PROJECT_DELETE)?
@@ -1653,10 +1730,11 @@ pub layer AppConfigured(build_env: str, github_repo: str, github_token: str): ht
         try {
             route(mut req, now_ns, now_ms, build_env.clone(), github_repo.clone(), github_token.clone())?
         } catch {
-            _ => blood_vibe.html_response(
-                500u16,
-                "<section id=\"center-stage\" class=\"center-stage\"><p class=\"empty-state\">Internal Server Error</p></section>",
-            ),
+            std.Malformed { .. } => error_response(500u16, "Error: malformed request data"),
+            blood_vibe.runs.RunsError.NotFound(msg) | blood_vibe.runs.RunsError.BadSpec(msg) | blood_vibe.runs.RunsError.BadJson(msg) | blood_vibe.runs.RunsError.Store(msg) | blood_vibe.runs.RunsError.Io(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
+            blood_vibe.llm.LlmError.BadUrl(msg) | blood_vibe.llm.LlmError.Http(msg) | blood_vibe.llm.LlmError.BadResponse(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
+            blood_vibe.llm.LlmError.ApiError(code, msg) => error_response(500u16, "Error: model API ${code}: ${sanitize_report_text(msg)}"),
+            err => error_response(500u16, "Error: ${sanitize_report_text(std.text.show(err))}"),
         }
     }
 }
@@ -1673,10 +1751,11 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
         try {
             route(mut req, now_ns, now_ms, "dev", blood_vibe.DEFAULT_GITHUB_REPO, "")?
         } catch {
-            _ => blood_vibe.html_response(
-                500u16,
-                "<section id=\"center-stage\" class=\"center-stage\"><p class=\"empty-state\">Internal Server Error</p></section>",
-            ),
+            std.Malformed { .. } => error_response(500u16, "Error: malformed request data"),
+            blood_vibe.runs.RunsError.NotFound(msg) | blood_vibe.runs.RunsError.BadSpec(msg) | blood_vibe.runs.RunsError.BadJson(msg) | blood_vibe.runs.RunsError.Store(msg) | blood_vibe.runs.RunsError.Io(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
+            blood_vibe.llm.LlmError.BadUrl(msg) | blood_vibe.llm.LlmError.Http(msg) | blood_vibe.llm.LlmError.BadResponse(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
+            blood_vibe.llm.LlmError.ApiError(code, msg) => error_response(500u16, "Error: model API ${code}: ${sanitize_report_text(msg)}"),
+            err => error_response(500u16, "Error: ${sanitize_report_text(std.text.show(err))}"),
         }
     }
 }

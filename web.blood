@@ -247,6 +247,8 @@ pub fn render_shell(
             notice.appendChild(text);
             notice.appendChild(dismiss);
             container.appendChild(notice);
+            var timeoutMs = isError ? 7000 : 3500;
+            setTimeout(function() { notice.remove(); }, timeoutMs);
         }
         function bvSyncProjectContext(id) {
             id = id || '';
@@ -640,7 +642,17 @@ pub fn render_shell(
         });
         document.body.addEventListener('htmx:responseError', function(e) {
             bvClearThinking();
-            bvShowNotice("Request failed (HTTP " + (e.detail && e.detail.xhr ? e.detail.xhr.status : "error") + "). Please check settings and try again.", true);
+            var status = (e.detail && e.detail.xhr) ? e.detail.xhr.status : "error";
+            var text = '';
+            try {
+                text = (e.detail && e.detail.xhr) ? String(e.detail.xhr.responseText || '') : '';
+            } catch (err) {
+                text = '';
+            }
+            text = text.replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim();
+            if (text.length > 240) text = text.slice(0, 240) + '…';
+            if (!text) text = 'Request failed (HTTP ' + status + '). Please check settings and try again.';
+            bvShowNotice(text, true);
         });
         document.body.addEventListener('htmx:sendError', function() {
             bvClearThinking();

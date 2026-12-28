@@ -314,13 +314,25 @@ pub fn render_files_stage(project_id: str) -> str needs { sql.Db, std.sys.Fs } f
         out.push("<h2>${safe_name} — Files</h2>")
         out.push("<p class=\"muted monospace\">${safe_root}</p>")
         out.push("<input type=\"search\" class=\"input rail-file-filter\" placeholder=\"Filter files by path…\" aria-label=\"Filter files\" oninput=\"bvFilterList(this)\" autocomplete=\"off\">")
+        let list_failed: bool = false
         let listing: str = try {
             blood_vibe.tools_fs.list_files(project.root_path, [], true)?
         } catch {
-            _ => "".clone(),
+            blood_vibe.tools_fs.ToolError.NotFound => {
+                list_failed = true
+                out.push("<div class=\"error-banner\"><strong>Folder does not exist on disk:</strong> <span class=\"monospace\">${safe_root}</span><button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/projects/${safe_id}/create-dir\" hx-target=\"#center-stage\">Create folder</button></div>")
+                "".clone()
+            },
+            err => {
+                list_failed = true
+                out.push("<div class=\"error-banner\"><strong>Could not list files:</strong> <span class=\"monospace\">${blood_vibe.escape_html(std.text.show(err))}</span></div>")
+                "".clone()
+            },
         }
         if listing.is_empty() {
-            out.push("<p class=\"empty-state\">No files found in this project folder.</p>")
+            if !list_failed {
+                out.push("<p class=\"empty-state\">No files found in this project folder.</p>")
+            }
         } else {
             out.push("<ul class=\"rail-list rail-file-list\">")
             for line in listing.lines() {
@@ -394,12 +406,16 @@ pub fn render_memory_stage(project_id: str, query: str, all_projects: bool) -> s
     out.push("<label class=\"toggle-label\"><input type=\"checkbox\" name=\"all_projects\" value=\"1\"${checked}> Search across all projects</label>")
     out.push("</form>")
     if !query.trim().is_empty() {
-        let hits: Vec<blood_vibe.memory.MemoryHit> = try {
-            blood_vibe.memory.memory_search(query, project_id, all_projects, "", 0u64)?
+        let hits: Vec<blood_vibe.memory.MemoryHit> = []
+        let search_error: str = ""
+        try {
+            hits = blood_vibe.memory.memory_search(query, project_id, all_projects, "", 0u64)?
         } catch {
-            _ => [],
+            err => search_error = std.text.show(err),
         }
-        if hits.is_empty() {
+        if !search_error.is_empty() {
+            out.push("<div class=\"error-banner\"><strong>Memory search failed:</strong> <span class=\"monospace\">${blood_vibe.escape_html(search_error)}</span></div>")
+        } else if hits.is_empty() {
             out.push("<p class=\"empty-state\">No past messages matched \"${safe_query}\".</p>")
         } else {
             out.push("<ul class=\"rail-list\">")
@@ -912,15 +928,29 @@ pub fn render_rail_files(project_id: str) -> str needs { sql.Db, std.sys.Fs } fa
     match project {
         .None => out.push("<p class=\"empty-state\">Project not found.</p>"),
         .Some(proj) => {
-            out.push("<div class=\"muted monospace\">${blood_vibe.escape_html(proj.root_path)}</div>")
+            let safe_id: str = blood_vibe.escape_html(proj.id)
+            let safe_root: str = blood_vibe.escape_html(proj.root_path)
+            out.push("<div class=\"muted monospace\">${safe_root}</div>")
             out.push("<input type=\"search\" class=\"input rail-file-filter\" placeholder=\"Filter files...\" aria-label=\"Filter files\" oninput=\"bvFilterList(this)\" autocomplete=\"off\">")
+            let list_failed: bool = false
             let listing: str = try {
                 blood_vibe.tools_fs.list_files(proj.root_path, [], true)?
             } catch {
-                _ => "".clone(),
+                blood_vibe.tools_fs.ToolError.NotFound => {
+                    list_failed = true
+                    out.push("<div class=\"error-banner\"><strong>Folder does not exist on disk:</strong> <span class=\"monospace\">${safe_root}</span><button type=\"button\" class=\"button button-small button-primary\" hx-post=\"/projects/${safe_id}/create-dir\" hx-target=\"#center-stage\">Create folder</button></div>")
+                    "".clone()
+                },
+                err => {
+                    list_failed = true
+                    out.push("<div class=\"error-banner\"><strong>Could not list files:</strong> <span class=\"monospace\">${blood_vibe.escape_html(std.text.show(err))}</span></div>")
+                    "".clone()
+                },
             }
             if listing.is_empty() {
-                out.push("<p class=\"empty-state\">No files found.</p>")
+                if !list_failed {
+                    out.push("<p class=\"empty-state\">No files found.</p>")
+                }
             } else {
                 out.push("<ul class=\"rail-list rail-file-list\">")
                 for line in listing.lines() {
@@ -1784,12 +1814,17 @@ pub fn render_file_drawer_mode(project_id: str, rel_path: str, start_line: u64, 
             }
             out.push("<button type=\"button\" class=\"button button-small button-secondary\" onclick=\"bvAttachFile('${safe_js_path}')\">Attach to chat</button>")
             out.push("</div></div>")
-            let content: str = try {
-                blood_vibe.tools_fs.read_file(proj.root_path, rel_path, start, start + 199u64, false)?
+            let content: str = ""
+            let read_error: str = ""
+            try {
+                content = blood_vibe.tools_fs.read_file(proj.root_path, rel_path, start, start + 199u64, false)?
             } catch {
-                _ => "".clone(),
+                blood_vibe.tools_fs.ToolError.NotFound => read_error = "File not found: ${rel_path}",
+                err => read_error = "Could not read file: ${std.text.show(err)}",
             }
-            if content.is_empty() {
+            if !read_error.is_empty() {
+                out.push("<div class=\"error-banner\"><strong>${blood_vibe.escape_html(read_error)}</strong></div>")
+            } else if content.is_empty() {
                 let message: str = if start == 1u64 {
                     "File is empty or could not be read.".clone()
                 } else {
@@ -1812,10 +1847,14 @@ pub fn render_file_drawer_mode(project_id: str, rel_path: str, start_line: u64, 
             } else {
                 out.push("<pre class=\"code-block\">${blood_vibe.escape_html(content)}</pre>")
             }
-            let next_content: str = try {
-                blood_vibe.tools_fs.read_file(proj.root_path, rel_path, start + 200u64, start + 200u64, false)?
-            } catch {
-                _ => "".clone(),
+            let next_content: str = if read_error.is_empty() {
+                try {
+                    blood_vibe.tools_fs.read_file(proj.root_path, rel_path, start + 200u64, start + 200u64, false)?
+                } catch {
+                    _ => "".clone(),
+                }
+            } else {
+                "".clone()
             }
             if !next_content.is_empty() {
                 let next_href: str = file_drawer_href(proj.id, rel_path, start + 200u64)
@@ -2429,6 +2468,7 @@ pub fn render_add_project_modal_with_default(default_dir: str) -> str needs { sq
                 <div class="modal-body">
                     <div class="field"><label class="field-label" for="project-name">Name</label><input class="input" id="project-name" name="name" placeholder="My Project"></div>
                     <div class="field"><label class="field-label" for="project-root">Root Path</label><input class="input" id="project-root" name="root_path" value="${safe_default_dir}" placeholder="/home/user/code/my-project"></div>
+                    <div class="field"><label class="toggle"><input type="checkbox" name="create_dir" value="1" checked> Create folder if it doesn't exist</label></div>
                     <div class="field"><label class="field-label" for="project-shell">Default Shell</label><input class="input" id="project-shell" name="default_shell" placeholder="cmd.exe (Windows) or sh (Linux)"></div>
                     ${model_field}
                 </div>

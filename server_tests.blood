@@ -1176,7 +1176,8 @@ test "POST sessions autotitle records visible feedback when the LLM fails" {
         )
         let body: str = response_text(response)
         assert response.status == 200u16
-        assert body.contains("Auto-title failed. Check the Session Title model settings and try again.")
+        assert body.contains("Auto-title failed")
+        assert body.contains("500")
         let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session("session-1")?
         assert messages.len() == 1u64
         assert messages[0].role == "assistant"
