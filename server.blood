@@ -477,7 +477,21 @@ priv fn run_agent_rounds(
     system_prompt.push("\n\n")
     system_prompt.push(build_runtime_header(project.clone(), session.clone()))
     let paused: bool = false
-    for round in 0..4u64 {
+    let hit_round_cap: bool = false
+    let max_rounds: u64 = 24u64
+    let current_session: blood_vibe.store.Session = session.clone()
+    let current_project: Option<blood_vibe.store.Project> = project.clone()
+    for round in 0..max_rounds {
+        if round > 0u64 {
+            if blood_vibe.store.get_session(session.id.clone())? is .Some(refreshed) {
+                current_session = refreshed
+            }
+            current_project = if current_session.project_id.is_empty() {
+                .None
+            } else {
+                blood_vibe.store.get_project(current_session.project_id.clone())?
+            }
+        }
         let messages: Vec<blood_vibe.llm.ChatMsg> = blood_vibe.agent.build_session_messages(
             session.id.clone(),
             system_prompt.clone(),
@@ -525,8 +539,8 @@ priv fn run_agent_rounds(
         paused = false
         for call in response.tool_calls.clone() {
             let outcome: blood_vibe.agent.ToolOutcome = blood_vibe.agent.dispatch_tool(
-                project.clone(),
-                session.clone(),
+                current_project.clone(),
+                current_session.clone(),
                 call.clone(),
                 ts,
                 new_id("approval-${call.id}", now_ns + ts),
@@ -564,6 +578,41 @@ priv fn run_agent_rounds(
         if paused {
             break
         }
+        if round + 1u64 == max_rounds {
+            hit_round_cap = true
+        }
+    }
+    if hit_round_cap && !paused {
+        let final_messages: Vec<blood_vibe.llm.ChatMsg> = blood_vibe.agent.build_session_messages(
+            session.id.clone(),
+            system_prompt.clone(),
+        )?
+        let final_reply: Option<blood_vibe.llm.ChatResponse> = try {
+            .Some(blood_vibe.llm.chat_complete_with_session(
+                blood_vibe.llm.ProviderConfig {
+                    base_url: provider.base_url.clone(),
+                    api_key: provider.api_key.clone(),
+                },
+                model.clone(),
+                final_messages,
+                [],
+                session.id.clone(),
+            )?)
+        } catch {
+            _ => .None,
+        }
+        if final_reply is .Some(reply) && !reply.content.trim().is_empty() {
+            ts += 1
+            record_message(
+                new_id("message-assistant-final", now_ns + ts),
+                session.id.clone(),
+                "assistant",
+                reply.content.clone(),
+                "",
+                "",
+                ts,
+            )?
+        }
     }
     let _ = blood_vibe.store.touch_session(session.id.clone(), ts)?
     session_response(session.id.clone())?
@@ -598,7 +647,7 @@ priv fn resolve_approval_route(
         .Completed(_) => true,
         _ => false,
     }
-    if approve && succeeded && !session_id.is_empty() {
+    if succeeded && !session_id.is_empty() {
         let remaining: Vec<blood_vibe.store.PendingApproval> = blood_vibe.store.list_pending_approvals_by_session(session_id.clone())?
         let has_pending: bool = false
         for item in remaining {
