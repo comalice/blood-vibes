@@ -1136,18 +1136,41 @@ test "render_file_drawer loads independent 200-line windows" {
     }
 }
 
-test "render_files_stage tags files and folders for the live filter and previews in drawer" {
+test "render_files_stage renders a collapsible folder tree with filterable file rows" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.Fs.make_dir_all("/proj/src/deep")?
         std.sys.write_text("/proj/src/main.blood", "a\nb\n")?
+        std.sys.write_text("/proj/src/deep/util.blood", "c\n")?
+        std.sys.write_text("/proj/README.md", "# Root\n")?
         blood_vibe.store.init_schema()?
         assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/proj"))? == 1
 
         let html: str = render_files_stage("p-1")?
         assert html.contains("oninput=\"bvFilterList(this)\"")
-        assert html.contains("class=\"rail-list-item\" data-file-path=\"src/main.blood\"")
-        assert html.contains("class=\"rail-list-item muted monospace\" data-file-path=\"src/\"")
+        assert html.contains("<details open class=\"file-tree-dir\">")
+        assert html.contains("class=\"file-tree-folder\">📁 src/</summary>")
+        assert html.contains("class=\"file-tree-folder\">📁 deep/</summary>")
+        assert html.contains("class=\"file-tree-file rail-list-item\" data-file-path=\"src/main.blood\"")
+        assert html.contains("class=\"file-tree-file rail-list-item\" data-file-path=\"src/deep/util.blood\"")
+        assert html.contains("class=\"file-tree-file rail-list-item\" data-file-path=\"README.md\"")
         assert html.contains("hx-get=\"/drawer/file?project_id=p-1&path=src%2Fmain.blood&in_drawer=1\" hx-target=\"#drawer-content\"")
+        assert html.contains("hx-get=\"/drawer/file?project_id=p-1&path=src%2Fmain.blood\" hx-target=\"#center-stage\"")
+    }
+}
+
+test "render_file_drawer_mode fills md-source with the real markdown for a .md file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/readme.md", "# Title\n\nSome **bold** text.\n")?
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.create_project(make_project("p-1", "Alpha", "/proj"))? == 1
+
+        let html: str = render_file_drawer_mode("p-1", "readme.md", 1u64, true)?
+        assert html.contains("<textarea class=\"md-source\" hidden># Title")
+        assert html.contains("Some **bold** text.")
+        assert !html.contains("<textarea class=\"md-source\" hidden></textarea>")
+        assert html.contains("<h1>Title</h1>")
+        assert html.contains("<strong>bold</strong>")
     }
 }
 

@@ -76,6 +76,8 @@ priv const SET_TELEMETRY_OPT_IN: u32 = 67u32
 priv const SESSION_STREAM_STATUS: u32 = 68u32
 priv const ENQUEUE_MESSAGE: u32 = 69u32
 priv const DELETE_QUEUED_MESSAGE: u32 = 70u32
+priv const COMPLETE_PROJECT_FILES: u32 = 71u32
+priv const COMPLETE_FS_DIRS: u32 = 72u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
@@ -1370,6 +1372,98 @@ priv fn bug_report(req: http.Request, repo: str, token: str, telemetry_url: str)
     }))
 }
 
+/// Splits a filesystem `prefix` into its parent directory (with a trailing
+/// slash) and the partial directory name to match. An empty prefix falls back
+/// to `default_dir` (or `/`).
+priv fn fs_prefix_parts(prefix: str, default_dir: str) -> (str, str) {
+    if prefix.is_empty() {
+        let base: str = if default_dir.is_empty() { "/".clone() } else { default_dir.clone() }
+        return (base, "".clone())
+    }
+    if prefix.ends_with("/") {
+        return (prefix.clone(), "".clone())
+    }
+    let parts: Vec<str> = prefix.split("/")
+    let name: str = parts[parts.len() - 1u64].clone()
+    let parent_len: u64 = prefix.len() - name.len()
+    let parent: str = if parent_len == 0u64 { "/".clone() } else { prefix[0..parent_len].clone() }
+    (parent, name)
+}
+
+/// `GET /api/files/complete?project_id=...&q=...` — up to 15 project file paths
+/// whose path contains `q` (case-insensitive), newest listing order preserved.
+priv fn complete_project_files(req: http.Request) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error, std.Malformed } {
+    let query: Map<str, str> = request_query(req)?
+    let project_id: str = form_value(query, "project_id")
+    let q: str = form_value(query, "q")
+    let project: Option<blood_vibe.store.Project> = if project_id.is_empty() {
+        .None
+    } else {
+        blood_vibe.store.get_project(project_id)?
+    }
+    let matches: Vec<str> = []
+    match project {
+        .None => {},
+        .Some(proj) => {
+            let listing: str = try {
+                blood_vibe.tools_fs.list_files(proj.root_path, [], true)?
+            } catch {
+                _ => "".clone(),
+            }
+            let needle: str = std.text.lower(q)
+            for line in listing.lines() {
+                if matches.len() >= 15u64 {
+                    break
+                }
+                if line.is_empty() || line.ends_with("/") {
+                    continue
+                }
+                let path: str = try {
+                    let at: u64 = line.find("\t")?
+                    line[0..at].clone()
+                } catch {
+                    _ => line.clone(),
+                }
+                let lower_path: str = std.text.lower(path.clone())
+                if needle.is_empty() || lower_path.contains(needle.clone()) {
+                    matches.push(path)
+                }
+            }
+        },
+    }
+    blood_vibe.json_response(200u16, std.json.encode<Vec<str>>(matches))
+}
+
+/// `GET /api/fs/complete?prefix=...` — up to 15 directory paths under the
+/// prefix's parent whose name starts with the typed segment.
+priv fn complete_fs_dirs(req: http.Request) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error, std.Malformed } {
+    let query: Map<str, str> = request_query(req)?
+    let prefix: str = form_value(query, "prefix")
+    let default_dir: str = (blood_vibe.store.get_app_setting("default_projects_dir")?) ?? ""
+    let (parent_dir, name_prefix) = fs_prefix_parts(prefix, default_dir)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(parent_dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let needle: str = std.text.lower(name_prefix)
+    let matches: Vec<str> = []
+    for entry in entries {
+        if matches.len() >= 15u64 {
+            break
+        }
+        if entry.kind != std.sys.FileKind.Dir {
+            continue
+        }
+        let lower_name: str = std.text.lower(entry.name)
+        if !needle.is_empty() && !lower_name.starts_with(needle.clone()) {
+            continue
+        }
+        matches.push(std.path.join(parent_dir.clone(), entry.name.clone()))
+    }
+    blood_vibe.json_response(200u16, std.json.encode<Vec<str>>(matches))
+}
+
 priv fn route(
     mut req: http.Request,
     now_ns: i64,
@@ -1388,6 +1482,8 @@ priv fn route(
     match req.route_id() {
         HEALTH => blood_vibe.json_response(200u16, blood_vibe.render_health_json(build_env)),
         ASSET => blood_vibe.static_asset_response(req.param(0u64) ?? ""),
+        COMPLETE_PROJECT_FILES => complete_project_files(req)?,
+        COMPLETE_FS_DIRS => complete_fs_dirs(req)?,
         BUG_REPORT => bug_report(req, github_repo, github_token, telemetry_url),
         SHELL => {
             let active_sessions: Vec<blood_vibe.store.Session> = blood_vibe.store.list_active_sessions()?
@@ -2055,6 +2151,8 @@ priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
         b.add(http.Method.Post, "/chat", GENERAL_CHAT)?
         b.add(http.Method.Post, "/chat/stop", STOP_GENERAL_CHAT)?
         b.add(http.Method.Post, "/api/bug-report", BUG_REPORT)?
+        b.add(http.Method.Get, "/api/files/complete", COMPLETE_PROJECT_FILES)?
+        b.add(http.Method.Get, "/api/fs/complete", COMPLETE_FS_DIRS)?
 }
 
 /// Configured live application layer (receives env-derived build metadata once

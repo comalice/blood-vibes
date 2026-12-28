@@ -293,6 +293,111 @@ pub fn detail_stage_bar(kind: str) -> str {
     detail_stage_bar_for("", "Workspace", kind)
 }
 
+/// One entry in the Files workspace folder tree. Directories carry a trailing
+/// `/` in `path`; files carry the line-count marker from `list_files`.
+priv struct FileTreeEntry {
+    path: str
+    is_dir: bool
+    line_count: str
+}
+
+/// Parses the flat `list_files` listing into tree entries without losing the
+/// per-file line count.
+priv fn parse_file_tree(listing: str) -> Vec<FileTreeEntry> {
+    let entries: Vec<FileTreeEntry> = []
+    for line in listing.lines() {
+        if line.is_empty() {
+            continue
+        }
+        if line.ends_with("/") {
+            entries.push(FileTreeEntry { path: line.clone(), is_dir: true, line_count: "".clone() })
+        } else {
+            let (path, count) = split_once(line, "\t")
+            entries.push(FileTreeEntry { path: path, is_dir: false, line_count: count })
+        }
+    }
+    entries
+}
+
+/// Returns `path` relative to `prefix`, or `.None` when the entry lives in a
+/// different subtree. `prefix` is `""` at the tree root.
+priv fn file_tree_rest(path: str, prefix: str) -> Option<str> {
+    if prefix.is_empty() {
+        return .Some(path.clone())
+    }
+    if path.starts_with(prefix) {
+        return .Some(path[prefix.len()..path.len()].clone())
+    }
+    .None
+}
+
+/// The basename shown inside a folder row (full path stays in `data-file-path`).
+priv fn file_tree_display_name(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    if parts.is_empty() {
+        return path.clone()
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+priv fn render_file_tree_file(entry: FileTreeEntry, project_id: str, file_icon: str) -> str {
+    let safe_id: str = blood_vibe.escape_html(project_id)
+    let safe_path: str = blood_vibe.escape_html(entry.path)
+    let safe_display: str = blood_vibe.escape_html(file_tree_display_name(entry.path))
+    let encoded_path: str = url_encode(entry.path)
+    let line_label: str = if entry.line_count == "-" { "binary".clone() } else { "${entry.line_count} lines" }
+    let safe_line_label: str = blood_vibe.escape_html(line_label)
+    let out: str = ""
+    out.push("<li class=\"file-tree-file rail-list-item\" data-file-path=\"${safe_path}\">")
+    out.push("<div class=\"card-actions\" style=\"justify-content:space-between;align-items:center\">")
+    out.push("<button type=\"button\" class=\"button button-ghost monospace\" hx-get=\"/drawer/file?project_id=${safe_id}&path=${encoded_path}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">${file_icon}<span>${safe_display}</span></button>")
+    out.push("<span class=\"card-actions\"><span class=\"muted\">${safe_line_label}</span><button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/file?project_id=${safe_id}&path=${encoded_path}&in_drawer=1\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">Preview</button></span>")
+    out.push("</div>")
+    out.push("</li>")
+    out
+}
+
+/// Renders one level of the folder tree: direct files first, then one
+/// collapsible `<details>` per direct subfolder, recursing into each.
+priv fn render_file_tree_level(entries: Vec<FileTreeEntry>, prefix: str, project_id: str) -> str {
+    let file_icon: str = blood_vibe.icon_sized("file", 14u64)
+    let out: str = ""
+    for entry in entries {
+        if entry.is_dir {
+            continue
+        }
+        let rest: str = match file_tree_rest(entry.path, prefix) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        if rest.contains("/") {
+            continue
+        }
+        out.push(render_file_tree_file(entry, project_id.clone(), file_icon.clone()))
+    }
+    for entry in entries {
+        if !entry.is_dir {
+            continue
+        }
+        let rest: str = match file_tree_rest(entry.path, prefix) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        if !rest.ends_with("/") {
+            continue
+        }
+        let inner: str = rest[0..rest.len() - 1u64].clone()
+        if inner.contains("/") {
+            continue
+        }
+        let safe_name: str = blood_vibe.escape_html(inner)
+        out.push("<details open class=\"file-tree-dir\"><summary class=\"file-tree-folder\">📁 ${safe_name}/</summary><ul class=\"file-tree-list\">")
+        out.push(render_file_tree_level(entries, entry.path.clone(), project_id.clone()))
+        out.push("</ul></details>")
+    }
+    out
+}
+
 /// Full-width Files workspace shown in `#center-stage` (Option 2: sidebar stays
 /// on Chats; main pane owns the full project file list & viewer, with optional
 /// RHS slide-out drawer preview).
@@ -310,7 +415,6 @@ pub fn render_files_stage(project_id: str) -> str needs { sql.Db, std.sys.Fs } f
         let safe_id: str = blood_vibe.escape_html(project.id)
         let safe_name: str = blood_vibe.escape_html(project.name)
         let safe_root: str = blood_vibe.escape_html(project.root_path)
-        let file_icon: str = blood_vibe.icon_sized("file", 14u64)
         out.push("<h2>${safe_name} — Files</h2>")
         out.push("<p class=\"muted monospace\">${safe_root}</p>")
         out.push("<input type=\"search\" class=\"input rail-file-filter\" placeholder=\"Filter files by path…\" aria-label=\"Filter files\" oninput=\"bvFilterList(this)\" autocomplete=\"off\">")
@@ -334,28 +438,10 @@ pub fn render_files_stage(project_id: str) -> str needs { sql.Db, std.sys.Fs } f
                 out.push("<p class=\"empty-state\">No files found in this project folder.</p>")
             }
         } else {
-            out.push("<ul class=\"rail-list rail-file-list\">")
-            for line in listing.lines() {
-                if line.is_empty() {
-                    continue
-                }
-                if line.ends_with("/") {
-                    let safe_dir: str = blood_vibe.escape_html(line)
-                    out.push("<li class=\"rail-list-item muted monospace\" data-file-path=\"${safe_dir}\"><strong>${safe_dir}</strong></li>")
-                    continue
-                }
-                let (path, line_count) = split_once(line, "\t")
-                let safe_path: str = blood_vibe.escape_html(path)
-                let encoded_path: str = url_encode(path)
-                let line_label: str = if line_count == "-" { "binary".clone() } else { "${line_count} lines" }
-                out.push("<li class=\"rail-list-item\" data-file-path=\"${safe_path}\">")
-                out.push("<div class=\"card-actions\" style=\"justify-content:space-between;align-items:center\">")
-                out.push("<button type=\"button\" class=\"button button-ghost monospace\" hx-get=\"/drawer/file?project_id=${safe_id}&path=${encoded_path}\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\">${file_icon}<span>${safe_path}</span></button>")
-                out.push("<span class=\"card-actions\"><span class=\"muted\">${line_label}</span><button type=\"button\" class=\"button button-small button-secondary\" hx-get=\"/drawer/file?project_id=${safe_id}&path=${encoded_path}&in_drawer=1\" hx-target=\"#drawer-content\" onclick=\"${DRAWER_OPEN}\">Preview</button></span>")
-                out.push("</div>")
-                out.push("</li>")
-            }
-            out.push("</ul>")
+            let entries: Vec<FileTreeEntry> = parse_file_tree(listing)
+            out.push("<div class=\"file-tree\">")
+            out.push(render_file_tree_level(entries, "".clone(), project.id.clone()))
+            out.push("</div>")
         }
     } else {
         out.push("<h2>Project Files</h2>")
@@ -1402,6 +1488,7 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     let diff_icon: str = blood_vibe.icon_sized("diff", 16u64)
     let check_icon: str = blood_vibe.icon_sized("check", 15u64)
     let clip_icon: str = blood_vibe.icon_sized("clip", 16u64)
+    let upload_icon: str = blood_vibe.icon_sized("upload", 16u64)
     let stop_icon: str = blood_vibe.icon_sized("stop", 14u64)
     let arrow_icon: str = blood_vibe.icon_sized("arrow", 16u64)
     let chevron_icon: str = blood_vibe.icon_sized("chevron", 15u64)
@@ -1550,11 +1637,13 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     out.push("</section>")
 
     out.push(render_queued_tray(session.id.clone())?)
+    out.push("<div id=\"bv-upload-chips\" class=\"bv-upload-chips\" style=\"display:none\"></div>")
     out.push("<form class=\"composer\" hx-post=\"/sessions/${safe_id}/chat\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\" hx-disabled-elt=\"find button[type='submit'], find textarea\" hx-on::before-request=\"bvOptimisticSend(this)\">")
     out.push("<div class=\"composer-inner\"><div class=\"composer-box\">")
-    out.push("<textarea class=\"composer-input\" name=\"prompt\" aria-label=\"Message\" placeholder=\"Ask anything or describe a change…\" onkeydown=\"if(event.key==='Enter'&amp;&amp;!event.shiftKey&amp;&amp;!event.isComposing){event.preventDefault();if(this.value.trim()){htmx.trigger(this.form,'submit');}}\"></textarea>")
+    out.push("<textarea id=\"prompt-input\" class=\"composer-input\" name=\"prompt\" aria-label=\"Message\" placeholder=\"Ask anything or describe a change…\" onkeydown=\"bvComposerKeydown(event, this)\"></textarea>")
     out.push("<div class=\"composer-toolbar\"><div class=\"composer-tools\">")
     out.push("<button type=\"button\" class=\"button button-ghost attach-button\" hx-get=\"/files/attach?project_id=${safe_project_id}\" hx-target=\"#modal-root\">${clip_icon}<span>Attach</span></button>${help_tip("Inserts @relative/path into your message so the assistant knows which project file you are referring to.")}")
+    out.push("<button type=\"button\" class=\"button button-ghost upload-button\" onclick=\"document.getElementById('bv-chat-upload').click()\">${upload_icon}<span>Upload file</span></button><input type=\"file\" id=\"bv-chat-upload\" class=\"bv-upload-input\" onchange=\"bvHandleFileUpload(this)\">${help_tip("Reads a local text file (up to 200 KB) and sends its contents with your message.")}")
     out.push("<span class=\"composer-hint\">Enter to send <span class=\"composer-hint-sep\">·</span> Shift+Enter for newline</span></div>")
     out.push("<div class=\"composer-actions\"><span class=\"htmx-indicator thinking-indicator\">Thinking…</span>")
     out.push("<button type=\"button\" class=\"button button-secondary stop-button\" onclick=\"htmx.trigger(this.closest('form'), 'htmx:abort')\">${stop_icon}<span>Stop</span></button>")
@@ -1682,7 +1771,7 @@ priv fn render_project_settings_modal_inner(project_id: str, saved: bool) -> str
     }
     out.push("<form id=\"project-settings-form\" hx-post=\"/projects/${safe_id}/settings\" hx-target=\"#modal-root\">")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-settings-name\">Name</label><input class=\"input\" id=\"project-settings-name\" name=\"name\" value=\"${safe_name}\"></div>")
-    out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-settings-root\">Root Path</label><input class=\"input\" id=\"project-settings-root\" name=\"root_path\" value=\"${safe_root}\"></div>")
+    out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-settings-root\">Root Path</label><input class=\"input bv-root-path-input\" id=\"project-settings-root\" name=\"root_path\" value=\"${safe_root}\" oninput=\"bvCompleteFsPath(this)\" onkeydown=\"bvRootPathKeydown(event, this)\" autocomplete=\"off\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\" for=\"project-settings-shell\">Default Shell</label><input class=\"input\" id=\"project-settings-shell\" name=\"default_shell\" value=\"${safe_shell}\"></div>")
     out.push("<div class=\"field\"><label class=\"field-label\">Default Model</label>")
     out.push(render_model_picker(providers, models, project.default_provider_id, project.default_model, false))
@@ -1878,12 +1967,10 @@ pub fn render_file_drawer_mode(project_id: str, rel_path: str, start_line: u64, 
                 }
                 out.push("<p class=\"empty-state\">${message}</p>")
             } else if is_markdown {
-                let raw_lines: Vec<str> = []
-                for line in content.lines() {
-                    let (_, text) = split_once(line, "\t")
-                    raw_lines.push(text)
-                }
-                let raw_md: str = std.text.join(raw_lines, "\n")
+                // `read_file(..., false)` returns plain lines with no line-number
+                // prefix, so the raw Markdown is the content itself. Splitting on
+                // a tab here used to yield an empty preview for every line.
+                let raw_md: str = std.text.join(content.lines(), "\n")
                 let safe_raw_md: str = blood_vibe.escape_html(raw_md.clone())
                 let fallback_md: str = render_markdown_html(raw_md)
                 out.push("<div class=\"md-file-wrap\">")
@@ -1922,6 +2009,7 @@ pub fn render_file_drawer_mode(project_id: str, rel_path: str, start_line: u64, 
 /// listing.
 pub fn render_attach_file_modal(project_id: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let close_icon: str = blood_vibe.icon("x")
+    let upload_icon: str = blood_vibe.icon_sized("upload", 16u64)
     let out: str = "<div class=\"modal-overlay\"><div class=\"modal-card attach-picker\" role=\"dialog\" aria-modal=\"true\">"
     out.push("<div class=\"modal-header\"><h2 class=\"modal-title\">Attach a file</h2>")
     out.push("<button type=\"button\" class=\"icon-button\" aria-label=\"Close\" onclick=\"bvCloseModal()\">${close_icon}<span>Close</span></button></div>")
@@ -1942,6 +2030,7 @@ pub fn render_attach_file_modal(project_id: str) -> str needs { sql.Db, std.sys.
                 _ => "".clone(),
             }
             out.push("<input type=\"search\" class=\"input attach-filter\" placeholder=\"Filter files...\" oninput=\"bvFilterList(this)\" autocomplete=\"off\">")
+            out.push("<div class=\"attach-upload\"><button type=\"button\" class=\"button button-secondary upload-button\" onclick=\"document.getElementById('bv-modal-upload').click()\">${upload_icon}<span>Upload file</span></button><input type=\"file\" id=\"bv-modal-upload\" class=\"bv-upload-input\" onchange=\"bvHandleFileUpload(this)\"></div>")
             let rows: str = ""
             for line in listing.lines() {
                 if line.is_empty() || line.ends_with("/") {
@@ -2530,7 +2619,7 @@ pub fn render_add_project_modal_with_default(default_dir: str) -> str needs { sq
             <form hx-post="/projects" hx-target="#center-stage" hx-swap="innerHTML" hx-on::after-request="${CLOSE_MODAL_ON_SUCCESS}">
                 <div class="modal-body">
                     <div class="field"><label class="field-label" for="project-name">Name</label><input class="input" id="project-name" name="name" placeholder="My Project"></div>
-                    <div class="field"><label class="field-label" for="project-root">Root Path</label><input class="input" id="project-root" name="root_path" value="${safe_default_dir}" placeholder="/home/user/code/my-project"></div>
+                    <div class="field"><label class="field-label" for="project-root">Root Path</label><input class="input bv-root-path-input" id="project-root" name="root_path" value="${safe_default_dir}" placeholder="/home/user/code/my-project" oninput="bvCompleteFsPath(this)" onkeydown="bvRootPathKeydown(event, this)" autocomplete="off"></div>
                     <div class="field"><label class="toggle"><input type="checkbox" name="create_dir" value="1" checked> Create folder if it doesn't exist</label></div>
                     <div class="field"><label class="field-label" for="project-shell">Default Shell</label><input class="input" id="project-shell" name="default_shell" placeholder="cmd.exe (Windows) or sh (Linux)"></div>
                     ${model_field}

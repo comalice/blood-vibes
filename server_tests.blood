@@ -113,7 +113,7 @@ test "GET root renders the full application shell" {
         assert body.contains("function bvShowNotice(msg, isError)")
         assert body.contains("id=\"bv-toast\" class=\"bv-toast\" role=\"status\"")
         assert body.contains("Request failed (HTTP ")
-        assert body.contains("Open a chat first to attach @")
+        assert body.contains("window.bvPendingAttach")
         assert body.contains("target.id === 'modal-root' && target.innerHTML.trim()")
         assert body.contains("input:not([type=hidden]), select, textarea, button")
         assert body.contains("setAttribute('aria-expanded', willOpen ? 'true' : 'false')")
@@ -1479,4 +1479,60 @@ test "error fingerprints are deterministic and secret-scrubbed" {
     assert first != different
     assert first.len() == 16u64
     assert !sanitize_report_text("boom sk-secret").contains("sk-secret")
+}
+
+test "GET api files complete filters project files case-insensitively" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        let _ = blood_vibe.store.create_project(seed_project("project-1", "Alpha"))?
+        std.sys.Fs.make_dir_all("/work/alpha/src")?
+        std.sys.write_text("/work/alpha/src/Main.blood", "a\n")?
+        std.sys.write_text("/work/alpha/readme.md", "b\n")?
+
+        let all: http.Response = http.call(.Get, "/api/files/complete?project_id=project-1&q=")
+        assert all.status == 200u16
+        let all_body: str = response_text(all)
+        assert all_body.contains("\"src/Main.blood\"")
+        assert all_body.contains("\"readme.md\"")
+
+        let filtered: http.Response = http.call(.Get, "/api/files/complete?project_id=project-1&q=main")
+        assert filtered.status == 200u16
+        let body: str = response_text(filtered)
+        assert body.contains("\"src/Main.blood\"")
+        assert !body.contains("readme.md")
+    }
+}
+
+test "GET api fs complete lists only directories matching the prefix" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        std.sys.Fs.make_dir_all("/work/alpha/src")?
+        std.sys.Fs.make_dir_all("/work/alpha/scripts")?
+        std.sys.Fs.make_dir_all("/work/alpha/other")?
+        std.sys.write_text("/work/alpha/file.txt", "x\n")?
+
+        let response: http.Response = http.call(.Get, "/api/fs/complete?prefix=/work/alpha/s")
+        assert response.status == 200u16
+        let body: str = response_text(response)
+        assert body.contains("\"/work/alpha/src\"")
+        assert body.contains("\"/work/alpha/scripts\"")
+        assert !body.contains("\"/work/alpha/other\"")
+        assert !body.contains("file.txt")
+    }
 }
