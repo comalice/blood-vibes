@@ -27,7 +27,7 @@ test "inline icons use the exact Figma svg stroke and path data" {
 
 test "render_shell includes the Figma project context, four tabs, footer, and drawer" {
     let context: str = "<section id=\"project-context\" class=\"project-context-box\"><select id=\"project-selector\"></select></section>"
-    let html: str = render_shell("Blood <Vibe>", "chats", "p-1", context, "<p>Rail</p>", "<p>Center</p>", 7, "dev", "comalice/blood-vibes")
+    let html: str = render_shell("Blood <Vibe>", "chats", "p-1", context, "<p>Rail</p>", "<p>Center</p>", 7, "dev", "comalice/blood-vibes", "")
     assert html.contains("/assets/htmx.min.js")
     assert html.contains("/assets/sse.js")
     assert html.contains("/assets/app.css")
@@ -80,7 +80,7 @@ test "render_shell includes the Figma project context, four tabs, footer, and dr
 }
 
 test "shell scripts synchronize project context and persist the theme" {
-    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "dev", "comalice/blood-vibes")
+    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "dev", "comalice/blood-vibes", "")
     assert html.contains("function bvSelectProject(select)")
     assert html.contains("htmx.ajax('GET', '/modals/add-project', '#modal-root')")
     assert html.contains("function bvShowProject(id)")
@@ -146,7 +146,7 @@ test "static_asset_response serves the standalone bug-report widget" {
 }
 
 test "render_shell exposes the build environment and bug-report widget" {
-    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "prod", "comalice/blood-vibes")
+    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "prod", "comalice/blood-vibes", "1")
     assert html.contains("<meta name=\"bv-env\" content=\"prod\">")
     assert html.contains("<meta name=\"bv-version\" content=\"0.1.0\">")
     assert html.contains("<meta name=\"bv-repo\" content=\"comalice/blood-vibes\">")
@@ -155,6 +155,27 @@ test "render_shell exposes the build environment and bug-report widget" {
     assert html.contains("data-repo=\"comalice/blood-vibes\"")
     assert html.contains("data-env=\"prod\"")
     assert html.contains("data-version=\"0.1.0\"")
+    assert html.contains("<meta name=\"bv-telemetry\" content=\"1\">")
+    assert !html.contains("id=\"telemetry-optin-banner\"")
+}
+
+test "render_shell gates telemetry meta and shows the first-run opt-in banner" {
+    let dev: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "dev", "comalice/blood-vibes", "1")
+    assert dev.contains("<meta name=\"bv-telemetry\" content=\"0\">")
+    assert !dev.contains("id=\"telemetry-optin-banner\"")
+
+    let opted_out: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "prod", "comalice/blood-vibes", "0")
+    assert opted_out.contains("<meta name=\"bv-telemetry\" content=\"0\">")
+    assert !opted_out.contains("id=\"telemetry-optin-banner\"")
+
+    let undecided: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "prod", "comalice/blood-vibes", "")
+    assert undecided.contains("<meta name=\"bv-telemetry\" content=\"0\">")
+    assert undecided.contains("id=\"telemetry-optin-banner\"")
+    assert undecided.contains("hx-post=\"/settings/telemetry\"")
+    assert undecided.contains("opt_in\":\"1\"")
+    assert undecided.contains("opt_in\":\"0\"")
+    assert undecided.contains("Enable crash reporting")
+    assert undecided.contains("No thanks")
 }
 
 test "health and response helpers use exact content types" {
@@ -169,7 +190,7 @@ test "health and response helpers use exact content types" {
 }
 
 test "shell scripts keep filters, copy, and top-bar tab sync robust" {
-    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "dev", "comalice/blood-vibes")
+    let html: str = render_shell("blood-vibe", "chats", "", "", "", "", 0, "dev", "comalice/blood-vibes", "")
     assert html.contains("var wrap = btn.closest('.md-code-wrap')")
     assert html.contains("document.execCommand('copy')")
     assert html.contains("input.closest('.drawer-section') || input.closest('.rail-section') || document")

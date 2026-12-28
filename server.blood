@@ -72,6 +72,7 @@ priv const WORKSPACE_RUNS: u32 = 63u32
 priv const WORKSPACE_MEMORY: u32 = 64u32
 priv const BUG_REPORT: u32 = 65u32
 priv const PROJECT_CREATE_DIR: u32 = 66u32
+priv const SET_TELEMETRY_OPT_IN: u32 = 67u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
@@ -933,6 +934,20 @@ pub struct BugReportResponse {
     fallback_url: str = ""
 }
 
+/// Sanitized JSON forwarded to the `tick` telemetry service when an unexpected
+/// production route error is auto-reported.
+@derive(std.Json)
+priv struct TelemetryReport {
+    app: str
+    version: str
+    env: str
+    fingerprint: str
+    component: str
+    title: str
+    description: str
+    auto_reported: bool
+}
+
 priv fn is_secret_token(token: str) -> bool {
     token.contains("sk-")
         || token.contains("ghp_")
@@ -999,6 +1014,89 @@ pub fn github_new_issue_url(repo: str, title: str, body: str) -> str {
     url
 }
 
+/// Keeps the fingerprint input bounded and on a UTF-8 boundary.
+priv fn report_prefix(s: str) -> str {
+    if s.len() <= 180u64 {
+        return s.clone()
+    }
+    let end: u64 = std.text.floor_char_boundary(s, 180u64)
+    s[0..end].clone()
+}
+
+/// Deterministic FNV-1a 64-bit hex fingerprint over `env:route:prefix`, so the
+/// same failure dedupes across restarts without storing raw error text.
+@overflow(wrap)
+pub fn error_fingerprint(build_env: str, route_id: u32, sanitized_prefix: str) -> str {
+    let seed: str = "${build_env}:${route_id}:${sanitized_prefix}"
+    let hash: u64 = 14695981039346656037u64
+    let n: u64 = seed.len()
+    let i: u64 = 0
+    while i < n {
+        hash = (hash ^ seed.byte(i).to_u64()) * 1099511628211u64
+        i += 1
+    }
+    std.text.fmt_hex_u64(hash, 16u64)
+}
+
+/// Records a locally deduped `error_event` and, only in an opted-in production
+/// build with a telemetry URL, forwards the sanitized report to `tick`. Every
+/// store and network failure is swallowed so error logging never panics.
+priv fn capture_route_error(
+    route_id: u32,
+    build_env: str,
+    telemetry_url: str,
+    err_text: str,
+    now_ms: i64,
+) needs { sql.Db, http.Client } {
+    let sanitized: str = sanitize_report_text(err_text)
+    let prefix: str = report_prefix(sanitized.clone())
+    let fingerprint: str = error_fingerprint(build_env.clone(), route_id, prefix)
+    let component: str = "route:${route_id}"
+    let recorded: Option<blood_vibe.store.ErrorEvent> = try {
+        .Some(blood_vibe.store.record_error_event(fingerprint.clone(), component.clone(), sanitized.clone(), now_ms)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(event) = recorded else {
+        return
+    }
+    if build_env != "prod" || telemetry_url.is_empty() || event.reported != 0i64 {
+        return
+    }
+    let opt_in: str = (try {
+        blood_vibe.store.get_app_setting("telemetry_opt_in")?
+    } catch {
+        _ => .None
+    }) ?? ""
+    if opt_in != "1" {
+        return
+    }
+    let payload: str = std.json.encode<TelemetryReport>(TelemetryReport {
+        app: blood_vibe.APP_NAME.clone(),
+        version: blood_vibe.APP_VERSION.clone(),
+        env: build_env.clone(),
+        fingerprint: event.fingerprint.clone(),
+        component: component.clone(),
+        title: "Unexpected application error".clone(),
+        description: sanitized.clone(),
+        auto_reported: true,
+    })
+    let forwarded: Option<http.ClientResponse> = try {
+        .Some(http.Client.post(telemetry_url.clone(), http.ClientBody.Json { data: payload }, http.RequestOptions {})?)
+    } catch {
+        _ => .None
+    }
+    if forwarded is .Some(response) {
+        if response.status >= 200u16 && response.status < 300u16 {
+            let _: i64 = try {
+                blood_vibe.store.mark_error_event_reported(event.fingerprint.clone(), "")?
+            } catch {
+                _ => 0i64
+            }
+        }
+    }
+}
+
 priv fn create_github_issue(
     repo: str,
     token: str,
@@ -1021,7 +1119,7 @@ priv fn create_github_issue(
     parsed.html_url
 }
 
-priv fn bug_report(req: http.Request, repo: str, token: str) -> http.Response needs { http.Client } {
+priv fn bug_report(req: http.Request, repo: str, token: str, telemetry_url: str) -> http.Response needs { http.Client } {
     let raw: str = try { std.bytes.to_str(req.body_bytes())? } catch {
         _ => return blood_vibe.json_response(400u16, "{\"ok\":false,\"error\":\"invalid body\"}"),
     }
@@ -1039,6 +1137,28 @@ priv fn bug_report(req: http.Request, repo: str, token: str) -> http.Response ne
         parsed.video_size_bytes,
         parsed.auto_reported,
     )
+    if !telemetry_url.is_empty() {
+        let forward_payload: str = std.json.encode<BugReportRequest>(BugReportRequest {
+            title: issue_title.clone(),
+            description: description.clone(),
+            diagnostics: diagnostics.clone(),
+            screenshot_data_url: parsed.screenshot_data_url.clone(),
+            video_size_bytes: parsed.video_size_bytes,
+            auto_reported: parsed.auto_reported,
+        })
+        let forwarded: Option<http.ClientResponse> = try {
+            .Some(http.Client.post(telemetry_url.clone(), http.ClientBody.Json { data: forward_payload }, http.RequestOptions {})?)
+        } catch {
+            _ => .None
+        }
+        if forwarded is .Some(response) {
+            let status: u16 = response.status
+            let forwarded_text: str = try { std.bytes.to_str(response.body)? } catch {
+                _ => "",
+            }
+            return blood_vibe.json_response(status, forwarded_text)
+        }
+    }
     if token.trim().is_empty() {
         let fallback: str = github_new_issue_url(repo.clone(), issue_title.clone(), body.clone())
         return blood_vibe.json_response(200u16, std.json.encode<BugReportResponse>(BugReportResponse {
@@ -1074,6 +1194,7 @@ priv fn route(
     build_env: str,
     github_repo: str,
     github_token: str,
+    telemetry_url: str,
 ) -> http.Response
     needs { sql.Db, std.sys.Fs, std.sys.Process, http.Client }
     fails { sql.Error, blood_vibe.runs.RunsError, blood_vibe.llm.LlmError, std.Malformed }
@@ -1084,7 +1205,7 @@ priv fn route(
     match req.route_id() {
         HEALTH => blood_vibe.json_response(200u16, blood_vibe.render_health_json(build_env)),
         ASSET => blood_vibe.static_asset_response(req.param(0u64) ?? ""),
-        BUG_REPORT => bug_report(req, github_repo, github_token),
+        BUG_REPORT => bug_report(req, github_repo, github_token, telemetry_url),
         SHELL => {
             let active_sessions: Vec<blood_vibe.store.Session> = blood_vibe.store.list_active_sessions()?
             let project_id: str = if active_sessions.is_empty() { "" } else { active_sessions[0].project_id.clone() }
@@ -1102,8 +1223,9 @@ priv fn route(
                 blood_vibe.ui.render_rail_chats_with_active(project_id, false, active_session_id)?,
                 center_html,
                 blood_vibe.store.count_unread_alerts()?,
-                build_env,
-                github_repo,
+                build_env.clone(),
+                github_repo.clone(),
+                (blood_vibe.store.get_app_setting("telemetry_opt_in")?) ?? "",
             ))
         }
         RAIL_PROJECTS => ok_html(blood_vibe.ui.render_rail_projects()?),
@@ -1226,7 +1348,15 @@ priv fn route(
             let form: Map<str, str> = request_form(req)?
             let default_dir: str = form_value(form, "default_projects_dir").trim()
             let _ = blood_vibe.store.set_app_setting("default_projects_dir", default_dir, now_ms)?
+            let telemetry_opt_in: str = if form_flag(form, "telemetry_opt_in") { "1" } else { "0" }
+            let _ = blood_vibe.store.set_app_setting("telemetry_opt_in", telemetry_opt_in, now_ms)?
             ok_html(blood_vibe.ui.render_settings_general_modal_with_saved(true)?)
+        }
+        SET_TELEMETRY_OPT_IN => {
+            let form: Map<str, str> = request_form(req)?
+            let telemetry_opt_in: str = if form_value(form, "opt_in") == "1" { "1" } else { "0" }
+            let _ = blood_vibe.store.set_app_setting("telemetry_opt_in", telemetry_opt_in, now_ms)?
+            ok_html("")
         }
         CREATE_SKILL => {
             let form: Map<str, str> = request_form(req)?
@@ -1670,6 +1800,7 @@ priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
         b.add(http.Method.Post, "/projects/{id}/delete", PROJECT_DELETE)?
         b.add(http.Method.Get, "/settings", SETTINGS)?
         b.add(http.Method.Post, "/settings/general", SAVE_GENERAL_SETTINGS)?
+        b.add(http.Method.Post, "/settings/telemetry", SET_TELEMETRY_OPT_IN)?
         b.add(http.Method.Post, "/skills", CREATE_SKILL)?
         b.add(http.Method.Post, "/skills/{id}/toggle", TOGGLE_SKILL)?
         b.add(http.Method.Post, "/skills/{id}/delete", DELETE_SKILL)?
@@ -1719,7 +1850,7 @@ priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
 
 /// Configured live application layer (receives env-derived build metadata once
 /// at startup so HTTP worker threads never touch non-shareable `std.sys.Env`).
-pub layer AppConfigured(build_env: str, github_repo: str, github_token: str): http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+pub layer AppConfigured(build_env: str, github_repo: str, github_token: str, telemetry_url: str): http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
     }
@@ -1727,14 +1858,20 @@ pub layer AppConfigured(build_env: str, github_repo: str, github_token: str): ht
     fn handle(mut req: http.Request) -> http.Response {
         let now_ns: i64 = std.time.wall_ns()
         let now_ms: i64 = now_ns / 1_000_000i64
+        let route_id: u32 = req.route_id()
         try {
-            route(mut req, now_ns, now_ms, build_env.clone(), github_repo.clone(), github_token.clone())?
+            route(mut req, now_ns, now_ms, build_env.clone(), github_repo.clone(), github_token.clone(), telemetry_url.clone())?
         } catch {
             std.Malformed { .. } => error_response(500u16, "Error: malformed request data"),
             blood_vibe.runs.RunsError.NotFound(msg) | blood_vibe.runs.RunsError.BadSpec(msg) | blood_vibe.runs.RunsError.BadJson(msg) | blood_vibe.runs.RunsError.Store(msg) | blood_vibe.runs.RunsError.Io(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
             blood_vibe.llm.LlmError.BadUrl(msg) | blood_vibe.llm.LlmError.Http(msg) | blood_vibe.llm.LlmError.BadResponse(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
             blood_vibe.llm.LlmError.ApiError(code, msg) => error_response(500u16, "Error: model API ${code}: ${sanitize_report_text(msg)}"),
-            err => error_response(500u16, "Error: ${sanitize_report_text(std.text.show(err))}"),
+            err => {
+                let raw: str = std.text.show(err)
+                let message: str = sanitize_report_text(raw.clone())
+                capture_route_error(route_id, build_env.clone(), telemetry_url.clone(), raw, now_ms)
+                error_response(500u16, "Error: ${message}")
+            },
         }
     }
 }
@@ -1748,14 +1885,20 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
     fn handle(mut req: http.Request) -> http.Response {
         let now_ns: i64 = std.time.wall_ns()
         let now_ms: i64 = now_ns / 1_000_000i64
+        let route_id: u32 = req.route_id()
         try {
-            route(mut req, now_ns, now_ms, "dev", blood_vibe.DEFAULT_GITHUB_REPO, "")?
+            route(mut req, now_ns, now_ms, "dev", blood_vibe.DEFAULT_GITHUB_REPO, "", "")?
         } catch {
             std.Malformed { .. } => error_response(500u16, "Error: malformed request data"),
             blood_vibe.runs.RunsError.NotFound(msg) | blood_vibe.runs.RunsError.BadSpec(msg) | blood_vibe.runs.RunsError.BadJson(msg) | blood_vibe.runs.RunsError.Store(msg) | blood_vibe.runs.RunsError.Io(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
             blood_vibe.llm.LlmError.BadUrl(msg) | blood_vibe.llm.LlmError.Http(msg) | blood_vibe.llm.LlmError.BadResponse(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
             blood_vibe.llm.LlmError.ApiError(code, msg) => error_response(500u16, "Error: model API ${code}: ${sanitize_report_text(msg)}"),
-            err => error_response(500u16, "Error: ${sanitize_report_text(std.text.show(err))}"),
+            err => {
+                let raw: str = std.text.show(err)
+                let message: str = sanitize_report_text(raw.clone())
+                capture_route_error(route_id, "dev".clone(), "".clone(), raw, now_ms)
+                error_response(500u16, "Error: ${message}")
+            },
         }
     }
 }

@@ -916,6 +916,31 @@ test "render_settings_general_modal saves a default directory and shows all four
     }
 }
 
+test "render_settings_general_modal shows the telemetry toggle and recent diagnostics" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.set_app_setting("telemetry_opt_in", "1", 1i64)? == 1
+        let event: blood_vibe.store.ErrorEvent = blood_vibe.store.record_error_event("fp-ui", "route:2", "boom sk-secret", 100i64)?
+        assert event.occurrences == 1
+
+        let html: str = render_settings_general_modal()?
+        assert html.contains("name=\"telemetry_opt_in\"")
+        assert html.contains("Send anonymous, secret-scrubbed crash reports to help fix bugs (prod builds only)")
+        assert html.contains("checked")
+        assert html.contains("Recent App Diagnostics")
+        assert html.contains("route:2")
+        assert html.contains("1 occurrences")
+        assert html.contains("not reported")
+        assert !html.contains("sk-secret")
+        assert html.contains("[REDACTED]")
+
+        // Opted-out builds leave the checkbox unchecked.
+        assert blood_vibe.store.set_app_setting("telemetry_opt_in", "0", 2i64)? == 1
+        let opted_out: str = render_settings_general_modal()?
+        assert !opted_out.contains("name=\"telemetry_opt_in\" value=\"1\" checked")
+    }
+}
+
 test "render_settings_skills_modal lists scoped skills and provides the add form" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         blood_vibe.store.init_schema()?

@@ -2195,6 +2195,9 @@ pub fn render_settings_general_modal() -> str needs { sql.Db } fails { sql.Error
 pub fn render_settings_general_modal_with_saved(saved: bool) -> str needs { sql.Db } fails { sql.Error } {
     let default_dir: str = (blood_vibe.store.get_app_setting("default_projects_dir")?) ?? ""
     let safe_default_dir: str = blood_vibe.escape_html(default_dir)
+    let telemetry_opt_in: str = (blood_vibe.store.get_app_setting("telemetry_opt_in")?) ?? ""
+    let telemetry_checked: str = if telemetry_opt_in == "1" { " checked" } else { "" }
+    let diagnostics: Vec<blood_vibe.store.ErrorEvent> = blood_vibe.store.list_error_events(5i64)?
     let out: str = ""
     out.push("<div class=\"modal-overlay\">")
     out.push("<div class=\"modal-card\" role=\"dialog\" aria-modal=\"true\">")
@@ -2206,8 +2209,22 @@ pub fn render_settings_general_modal_with_saved(saved: bool) -> str needs { sql.
     }
     out.push("<form id=\"settings-general-form\" hx-post=\"/settings/general\" hx-target=\"#modal-root\">")
     out.push("<div class=\"field\"><div class=\"field-label\"><label for=\"default-projects-dir\">Default Projects Directory</label>${help_tip("Base folder used to pre-fill the Root Path field when creating a new project.")}</div><input class=\"input\" id=\"default-projects-dir\" name=\"default_projects_dir\" value=\"${safe_default_dir}\" placeholder=\"/home/user/git\"></div>")
+    out.push("<div class=\"field\"><label class=\"checkbox-field\" for=\"telemetry-opt-in\"><input type=\"checkbox\" id=\"telemetry-opt-in\" name=\"telemetry_opt_in\" value=\"1\"${telemetry_checked}> Send anonymous, secret-scrubbed crash reports to help fix bugs (prod builds only)</label></div>")
     out.push("<span class=\"unsaved-badge\">Unsaved changes</span>")
     out.push("</form>")
+    out.push("<div class=\"rail-section-title\" style=\"margin-top:1rem\">Recent App Diagnostics${help_tip("Local crash reports recorded by this app. Production builds only forward them when crash reporting is enabled.")}</div>")
+    if diagnostics.is_empty() {
+        out.push("<p class=\"empty-state\">No app errors recorded.</p>")
+    } else {
+        out.push("<ul class=\"rail-list\">")
+        for event in diagnostics {
+            let safe_component: str = blood_vibe.escape_html(event.component)
+            let safe_message: str = blood_vibe.escape_html(blood_vibe.server.sanitize_report_text(event.message.clone()))
+            let reported_label: str = if event.reported != 0i64 { "reported" } else { "not reported" }
+            out.push("<li class=\"rail-list-item\"><span class=\"badge\">${safe_component}</span><div class=\"muted\">${safe_message}</div><div class=\"muted\">${event.occurrences} occurrences · ${reported_label}</div></li>")
+        }
+        out.push("</ul>")
+    }
     out.push("</div>")
     out.push("<div class=\"modal-footer\"><span class=\"modal-footer-hint\">Esc to close</span><button type=\"button\" class=\"button button-ghost\" onclick=\"bvCloseModal()\">Cancel</button><button type=\"submit\" form=\"settings-general-form\" class=\"button button-primary\">Save Settings</button></div>")
     out.push("</div>")

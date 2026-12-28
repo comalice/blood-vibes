@@ -173,6 +173,23 @@ pub struct Skill {
     pub updated_at: i64
 }
 
+/// One deduplicated client-side error. Rows are keyed by a deterministic
+/// `fingerprint`; repeated occurrences bump `occurrences` and `last_seen_at`
+/// instead of inserting a second row. `reported` is 0/1 and `issue_url` is the
+/// remote tracker URL when a crash report was accepted.
+@derive(Eq, Show, sql.Row)
+pub struct ErrorEvent {
+    pub id: str
+    pub fingerprint: str
+    pub component: str
+    pub message: str
+    pub occurrences: i64
+    pub reported: i64
+    pub issue_url: str
+    pub first_seen_at: i64
+    pub last_seen_at: i64
+}
+
 // ---------------------------------------------------------------------------
 // Schema
 // ---------------------------------------------------------------------------
@@ -323,6 +340,19 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
             updated_at INTEGER NOT NULL DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS error_events (
+            id TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL UNIQUE,
+            component TEXT NOT NULL,
+            message TEXT NOT NULL,
+            occurrences INTEGER NOT NULL DEFAULT 1,
+            reported INTEGER NOT NULL DEFAULT 0,
+            issue_url TEXT NOT NULL DEFAULT '',
+            first_seen_at INTEGER NOT NULL,
+            last_seen_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_error_events_last_seen ON error_events(last_seen_at DESC);
         CREATE INDEX IF NOT EXISTS idx_skills_scope ON skills(scope, scope_id);
         CREATE INDEX IF NOT EXISTS idx_models_provider ON models(provider_id);
         CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
@@ -1048,6 +1078,62 @@ pub fn set_app_setting(key: str, value: str, updated_at: i64) -> i64 needs { sql
     sql.exec(
         "INSERT INTO app_settings(key, value, updated_at) VALUES(?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         [sql.text(key), sql.text(value), sql.int(updated_at)],
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Error events
+// ---------------------------------------------------------------------------
+
+pub fn get_error_event(fingerprint: str) -> Option<ErrorEvent> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<ErrorEvent>(
+        "SELECT id, fingerprint, component, message, occurrences, reported, issue_url, first_seen_at, last_seen_at FROM error_events WHERE fingerprint = ?",
+        [sql.text(fingerprint)],
+    )?
+}
+
+/// Upsert one error occurrence by `fingerprint`. A first sighting inserts a row
+/// with `occurrences = 1`; a repeat bumps the counter and `last_seen_at`.
+pub fn record_error_event(fingerprint: str, component: str, message: str, now_ms: i64) -> ErrorEvent needs { sql.Db } fails { sql.Error } {
+    let existing: Option<ErrorEvent> = get_error_event(fingerprint.clone())?
+    if existing is .Some(event) {
+        let _ = sql.exec(
+            "UPDATE error_events SET occurrences = occurrences + 1, last_seen_at = ?, component = ?, message = ? WHERE fingerprint = ?",
+            [sql.int(now_ms), sql.text(component), sql.text(message), sql.text(fingerprint.clone())],
+        )?
+        let updated: Option<ErrorEvent> = get_error_event(fingerprint)?
+        updated ?? event
+    } else {
+        let event: ErrorEvent = ErrorEvent {
+            id: fingerprint.clone(),
+            fingerprint: fingerprint.clone(),
+            component: component.clone(),
+            message: message.clone(),
+            occurrences: 1i64,
+            reported: 0i64,
+            issue_url: "".clone(),
+            first_seen_at: now_ms,
+            last_seen_at: now_ms,
+        }
+        let _ = sql.exec(
+            "INSERT INTO error_events(id, fingerprint, component, message, occurrences, reported, issue_url, first_seen_at, last_seen_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [sql.text(event.id.clone()), sql.text(event.fingerprint.clone()), sql.text(event.component.clone()), sql.text(event.message.clone()), sql.int(event.occurrences), sql.int(event.reported), sql.text(event.issue_url.clone()), sql.int(event.first_seen_at), sql.int(event.last_seen_at)],
+        )?
+        event
+    }
+}
+
+pub fn list_error_events(limit: i64) -> Vec<ErrorEvent> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<ErrorEvent>(
+        "SELECT id, fingerprint, component, message, occurrences, reported, issue_url, first_seen_at, last_seen_at FROM error_events ORDER BY last_seen_at DESC, first_seen_at DESC LIMIT ?",
+        [sql.int(limit)],
+    )?
+}
+
+pub fn mark_error_event_reported(fingerprint: str, issue_url: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE error_events SET reported = 1, issue_url = ? WHERE fingerprint = ?",
+        [sql.text(issue_url), sql.text(fingerprint)],
     )?
 }
 

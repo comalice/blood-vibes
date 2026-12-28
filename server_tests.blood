@@ -1380,7 +1380,7 @@ test "POST api bug-report creates a GitHub issue when a token is configured" {
                 },
             ],
         }),
-        AppConfigured("prod", "comalice/blood-vibes", "ghp_testtoken"),
+        AppConfigured("prod", "comalice/blood-vibes", "ghp_testtoken", ""),
     } {
         blood_vibe.store.init_schema()?
         let response: http.Response = http.call(
@@ -1394,4 +1394,89 @@ test "POST api bug-report creates a GitHub issue when a token is configured" {
         assert body.contains("\"mode\":\"github\"")
         assert body.contains("issues/42")
     }
+}
+
+test "POST settings telemetry persists opt-in and opt-out" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        App,
+    } {
+        blood_vibe.store.init_schema()?
+        assert blood_vibe.store.get_app_setting("telemetry_opt_in")? is .None
+
+        let enabled: http.Response = http.call(
+            .Post,
+            "/settings/telemetry",
+            "Content-Type: application/x-www-form-urlencoded",
+            "opt_in=1",
+        )
+        assert enabled.status == 200u16
+        assert response_text(enabled) == ""
+        assert blood_vibe.store.get_app_setting("telemetry_opt_in")? is .Some(value) && value == "1"
+
+        let disabled: http.Response = http.call(
+            .Post,
+            "/settings/telemetry",
+            "Content-Type: application/x-www-form-urlencoded",
+            "opt_in=0",
+        )
+        assert disabled.status == 200u16
+        assert response_text(disabled) == ""
+        assert blood_vibe.store.get_app_setting("telemetry_opt_in")? is .Some(value) && value == "0"
+    }
+}
+
+test "POST api bug-report forwards sanitized reports to the telemetry service" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    matcher: http.StubMatch.Prefix { prefix: "/api/telemetry" },
+                    reply: http.StubReply.Ok {
+                        status: 202u16,
+                        body: std.bytes.of_str("{\"ok\":true,\"issue_url\":\"https://tick.example/1\"}"),
+                    },
+                },
+            ],
+        }),
+        AppConfigured("prod", "comalice/blood-vibes", "", "https://tick.example/api/telemetry"),
+    } {
+        blood_vibe.store.init_schema()?
+        let response: http.Response = http.call(
+            .Post,
+            "/api/bug-report",
+            "Content-Type: application/json",
+            "{\"title\":\"Broken sk-secret\",\"description\":\"Something failed\",\"auto_reported\":true}",
+        )
+        assert response.status == 202u16
+        let body: str = response_text(response)
+        assert body.contains("tick.example/1")
+
+        let recorded: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1u64
+        let request_body: str = client_body_text(recorded[0].clone())
+        assert request_body.contains("\"auto_reported\":true")
+        assert !request_body.contains("sk-secret")
+        assert request_body.contains("[REDACTED]")
+    }
+}
+
+test "error fingerprints are deterministic and secret-scrubbed" {
+    let first: str = error_fingerprint("prod", 7u32, "boom sk-secret")
+    let second: str = error_fingerprint("prod", 7u32, "boom sk-secret")
+    let different: str = error_fingerprint("prod", 8u32, "boom sk-secret")
+    assert first == second
+    assert first != different
+    assert first.len() == 16u64
+    assert !sanitize_report_text("boom sk-secret").contains("sk-secret")
 }

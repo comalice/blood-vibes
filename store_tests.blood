@@ -22,6 +22,7 @@ test "init_schema is idempotent and starts empty" {
         assert list_models()?.len() == 0u64
         assert list_model_roles()?.len() == 0u64
         assert list_skills()?.len() == 0u64
+        assert list_error_events(10i64)?.len() == 0u64
         assert count_unread_alerts()? == 0
     }
 }
@@ -865,6 +866,43 @@ test "app settings upsert and read" {
         assert set_app_setting("lang", "en", 12i64)? == 1
         assert get_app_setting("lang")? is .Some(v) && v == "en"
         assert get_app_setting("missing")? is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error events
+// ---------------------------------------------------------------------------
+
+test "error events dedupe by fingerprint and track reporting" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        let first: ErrorEvent = record_error_event("fp-1", "route:1", "boom", 100i64)?
+        assert first.occurrences == 1
+        assert first.reported == 0
+        assert first.first_seen_at == 100
+        assert first.last_seen_at == 100
+
+        // A repeat with the same fingerprint bumps the counter and last_seen_at.
+        let second: ErrorEvent = record_error_event("fp-1", "route:1", "boom again", 200i64)?
+        assert second.occurrences == 2
+        assert second.message == "boom again"
+        assert second.first_seen_at == 100
+        assert second.last_seen_at == 200
+        assert list_error_events(10i64)?.len() == 1u64
+
+        // A distinct fingerprint is a distinct row.
+        let other: ErrorEvent = record_error_event("fp-2", "route:2", "other", 150i64)?
+        assert other.occurrences == 1
+        assert list_error_events(10i64)?.len() == 2u64
+        // Most recent first.
+        assert list_error_events(10i64)?[0].fingerprint == "fp-1"
+        assert list_error_events(10i64)?[1].fingerprint == "fp-2"
+
+        assert mark_error_event_reported("fp-1", "https://tracker/1")? == 1
+        assert get_error_event("fp-1")? is .Some(event) && event.reported == 1 && event.issue_url == "https://tracker/1"
+        assert get_error_event("fp-2")? is .Some(event) && event.reported == 0 && event.issue_url == ""
+        assert mark_error_event_reported("missing", "")? == 0
     }
 }
 

@@ -141,11 +141,25 @@ pub fn render_shell(
     unread_alerts: i64,
     env: str,
     repo: str,
+    telemetry_opt_in: str,
 ) -> str {
     let safe_title: str = escape_html(title)
     let safe_project_id: str = escape_html(project_id)
     let safe_env: str = escape_html(env)
     let safe_repo: str = escape_html(repo)
+    let telemetry_enabled: bool = env == "prod" && telemetry_opt_in == "1"
+    let telemetry_meta: str = if telemetry_enabled { "1" } else { "0" }
+    let optin_banner: str = if env == "prod" && telemetry_opt_in.is_empty() {
+        """
+        <div id="telemetry-optin-banner" class="telemetry-optin-banner" role="region" aria-label="Crash reporting opt-in">
+            <span class="telemetry-optin-text">Help fix bugs: send anonymous, secret-scrubbed crash reports from production builds.</span>
+            <button type="button" class="button button-small button-primary" hx-post="/settings/telemetry" hx-vals='{"opt_in":"1"}' hx-target="#telemetry-optin-banner" hx-swap="outerHTML">Enable crash reporting</button>
+            <button type="button" class="button button-small button-ghost" hx-post="/settings/telemetry" hx-vals='{"opt_in":"0"}' hx-target="#telemetry-optin-banner" hx-swap="outerHTML">No thanks</button>
+        </div>
+        """
+    } else {
+        ""
+    }
     let chats_tab: str = rail_tab(active_tab, "chats", "chat", "Chats", "/rail/chats", project_id)
     let files_tab: str = rail_tab(active_tab, "files", "file", "Files", "/workspace/files", project_id)
     let runs_tab: str = rail_tab(active_tab, "runs", "runs", "Runs", "/workspace/runs", project_id)
@@ -170,6 +184,7 @@ pub fn render_shell(
         <meta name="bv-env" content="${safe_env}">
         <meta name="bv-version" content="${APP_VERSION}">
         <meta name="bv-repo" content="${safe_repo}">
+        <meta name="bv-telemetry" content="${telemetry_meta}">
         <link rel="stylesheet" href="/assets/app.css">
         <script defer src="/assets/htmx.min.js"></script>
         <script defer src="/assets/sse.js"></script>
@@ -177,6 +192,7 @@ pub fn render_shell(
         <script defer src="/assets/bug-report.js" data-endpoint="/api/bug-report" data-repo="${safe_repo}" data-env="${safe_env}" data-version="${APP_VERSION}"></script>
     </head>
     <body>
+        ${optin_banner}
         <div id="app-shell" class="app-shell" data-theme="dark" data-project-id="${safe_project_id}">
             <header class="app-menubar" aria-label="Workspace menu bar">
                 <div class="menubar-left">
