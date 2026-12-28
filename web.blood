@@ -619,28 +619,121 @@ pub fn render_shell(
         function bvEscapeHtml(s) {
             return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
         }
-        function bvOptimisticSend(form) {
+        function bvComposerSessionId(form) {
+            var action = form.getAttribute('hx-post') || form.getAttribute('action') || '';
+            var parts = action.split('/');
+            return parts.length >= 3 ? decodeURIComponent(parts[2]) : '';
+        }
+        function bvAppendOptimisticUser(inner, text) {
+            var empty = inner.querySelector('.empty-conversation');
+            if (empty) empty.remove();
+            var row = document.createElement('div');
+            row.className = 'message message-user optimistic-message';
+            row.innerHTML = '<div class="message-user-row"><div class="message-user-copy"><div class="message-role">You</div><div class="message-content">' + bvEscapeHtml(text) + '</div></div></div>';
+            inner.appendChild(row);
+        }
+        function bvShowLiveBubble(sessionId, status) {
+            var bubble = document.getElementById('live-stream-bubble');
+            if (!bubble) return;
+            bubble.setAttribute('data-session-id', sessionId);
+            bubble.setAttribute('data-stream-url', '/sessions/' + encodeURIComponent(sessionId) + '/stream');
+            bubble.style.display = '';
+            var statusEl = document.getElementById('live-stream-status');
+            if (statusEl) statusEl.textContent = status || 'Thinking…';
+            var out = document.getElementById('live-stream-output');
+            if (out) out.innerHTML = '';
+        }
+        function bvStopStreamPoll() {
+            if (window.bvStreamPollTimer) {
+                clearInterval(window.bvStreamPollTimer);
+                window.bvStreamPollTimer = null;
+            }
+        }
+        function bvStartStreamPoll(sessionId) {
+            bvStopStreamPoll();
+            var url = '/sessions/' + encodeURIComponent(sessionId) + '/stream';
+            window.bvStreamPollTimer = setInterval(function() {
+                fetch(url, { headers: { 'Accept': 'application/json' } }).then(function(r) { return r.json(); }).then(function(data) {
+                    if (!data) return;
+                    var statusEl = document.getElementById('live-stream-status');
+                    if (statusEl && typeof data.status_text === 'string') statusEl.textContent = data.status_text || 'Thinking…';
+                    var out = document.getElementById('live-stream-output');
+                    if (out && typeof data.partial_text === 'string') {
+                        if (window.marked && typeof window.marked.parse === 'function') {
+                            out.innerHTML = window.marked.parse(data.partial_text, { gfm: true, breaks: true });
+                        } else {
+                            out.textContent = data.partial_text;
+                        }
+                    }
+                    bvScrollChatBottom();
+                }).catch(function() {});
+            }, 120);
+        }
+        function bvFinishStream() {
+            bvStopStreamPoll();
+            window.bvStreamingSessionId = '';
+            var bubble = document.getElementById('live-stream-bubble');
+            if (bubble) bubble.style.display = 'none';
+        }
+        // The composer is the one place a turn starts. While a session streams,
+        // a follow-up POSTs to /queue instead of starting a second LLM turn.
+        function bvSubmitChat(form, event) {
+            if (event && event.preventDefault) event.preventDefault();
             if (!form) return;
             var textarea = form.querySelector('textarea[name="prompt"]');
             if (!textarea) return;
             var text = (textarea.value || '').trim();
             if (!text) return;
+            var sessionId = bvComposerSessionId(form);
             var stream = document.getElementById('chat-stream');
-            if (!stream) return;
-            var inner = stream.querySelector('.chat-stream-inner');
-            if (!inner) return;
-            var empty = inner.querySelector('.empty-conversation');
-            if (empty) empty.remove();
-            var userRow = document.createElement('div');
-            userRow.className = 'message-user-row optimistic-message';
-            userRow.innerHTML = '<div class="message-user-copy"><div class="message-role">You</div><div class="message-content">' + bvEscapeHtml(text) + '</div></div>';
-            inner.appendChild(userRow);
-            var thinking = document.createElement('div');
-            thinking.className = 'thinking-row';
-            thinking.textContent = 'blood-vibe · Thinking…';
-            inner.appendChild(thinking);
-            stream.scrollTop = stream.scrollHeight;
+            var inner = stream ? stream.querySelector('.chat-stream-inner') : null;
+            if (sessionId && window.bvStreamingSessionId === sessionId) {
+                textarea.value = '';
+                fetch('/sessions/' + encodeURIComponent(sessionId) + '/queue', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: 'prompt=' + encodeURIComponent(text)
+                }).then(function(r) { return r.text(); }).then(function(html) {
+                    var tray = document.getElementById('queued-messages-tray');
+                    if (tray) {
+                        tray.outerHTML = html;
+                        if (window.htmx) htmx.process(document.getElementById('queued-messages-tray') || document);
+                    }
+                }).catch(function() { bvShowNotice('Could not queue follow-up message.', true); });
+                return;
+            }
+            if (inner) bvAppendOptimisticUser(inner, text);
+            textarea.value = '';
+            bvShowLiveBubble(sessionId, 'Thinking…');
+            if (sessionId) {
+                window.bvStreamingSessionId = sessionId;
+                bvStartStreamPoll(sessionId);
+            }
+            fetch('/sessions/' + encodeURIComponent(sessionId) + '/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: 'prompt=' + encodeURIComponent(text)
+            }).then(function(r) { return r.text(); }).then(function(html) {
+                bvFinishStream();
+                var stage = document.getElementById('center-stage');
+                if (stage && html) {
+                    stage.innerHTML = html;
+                    if (window.htmx) htmx.process(stage);
+                    bvRenderMarkdown(stage);
+                    bvScrollChatBottom();
+                }
+            }).catch(function() {
+                bvFinishStream();
+                bvShowNotice('Message failed. Check settings and try again.', true);
+            });
         }
+        // Retained hook for the composer markup; htmx calls it on htmx:beforeRequest.
+        function bvOptimisticSend(form) {
+            bvSubmitChat(form, window.bvBeforeRequestEvent || window.event || null);
+        }
+        document.addEventListener('htmx:beforeRequest', function(e) {
+            window.bvBeforeRequestEvent = e;
+        }, true);
         function bvClearThinking() {
             var rows = document.querySelectorAll('.thinking-row');
             for (var i = 0; i < rows.length; i++) rows[i].remove();
@@ -812,7 +905,7 @@ pub fn render_shell(
             var empty = scope.querySelector('.attach-empty');
             if (empty) empty.style.display = shown === 0 ? '' : 'none';
         }
-        document.addEventListener('DOMContentLoaded', function() { bvInitTheme(); bvInitRailResizer(); bvCaptureActiveSession(); bvScrollChatBottom(); });
+        document.addEventListener('DOMContentLoaded', function() { bvInitTheme(); bvInitRailResizer(); bvCaptureActiveSession(); bvScrollChatBottom(); window.bvStreamingSessionId = window.bvStreamingSessionId || ''; });
         document.body.addEventListener('htmx:afterSwap', function(e) {
             if (!e.detail || !e.detail.target) return;
             var target = e.detail.target;
@@ -821,6 +914,7 @@ pub fn render_shell(
                 if (context) bvSyncProjectContext(context.getAttribute('data-stage-project-id') || '');
                 bvCaptureActiveSession();
                 bvScrollChatBottom();
+                if (window.bvStreamingSessionId) bvFinishStream();
             }
             if (target.id === 'chat-stream') bvScrollChatBottom();
             if (target.id === 'project-context') bvSyncProjectContext(target.getAttribute('data-project-id') || '');

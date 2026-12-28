@@ -73,12 +73,33 @@ priv const WORKSPACE_MEMORY: u32 = 64u32
 priv const BUG_REPORT: u32 = 65u32
 priv const PROJECT_CREATE_DIR: u32 = 66u32
 priv const SET_TELEMETRY_OPT_IN: u32 = 67u32
+priv const SESSION_STREAM_STATUS: u32 = 68u32
+priv const ENQUEUE_MESSAGE: u32 = 69u32
+priv const DELETE_QUEUED_MESSAGE: u32 = 70u32
 
 @derive(std.Json)
 priv struct StoredToolCall {
     id: str
     name: str
     arguments_json: str
+}
+
+/// The JSON shape `GET /sessions/{id}/stream` returns to the polling browser.
+@derive(std.Json)
+priv struct SessionStreamPayload {
+    active: bool
+    status_text: str
+    partial_text: str
+    queued_count: i64
+}
+
+/// One bounded agent turn plus the two states the caller needs to decide
+/// whether to drain queued follow-ups: the rendered response, whether a tool
+/// paused for approval, and whether the user cancelled mid-stream.
+priv struct AgentRoundResult {
+    response: http.Response
+    paused: bool
+    cancelled: bool
 }
 
 priv fn ok_html(body: str) -> http.Response {
@@ -203,6 +224,32 @@ pub fn ensure_upstream_models_seeded(now_ms: i64) needs { sql.Db } fails { sql.E
 
 priv fn session_response(session_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
     ok_html(blood_vibe.ui.render_session_stage(session_id)?)
+}
+
+/// The browser polls this on a worker thread while a turn streams, so it must
+/// stay cheap: one row read plus one count, both from SQLite.
+priv fn session_stream_json(session_id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let stream: Option<blood_vibe.store.SessionStream> = blood_vibe.store.get_session_stream(session_id.clone())?
+    let queued: Vec<blood_vibe.store.QueuedMessage> = blood_vibe.store.list_queued_messages(session_id.clone())?
+    let active: bool = match stream {
+        .Some(live) => live.active != 0i64,
+        .None => false,
+    }
+    let status_text: str = match stream {
+        .Some(live) => live.status_text.clone(),
+        .None => "".clone(),
+    }
+    let partial_text: str = match stream {
+        .Some(live) => live.partial_text.clone(),
+        .None => "".clone(),
+    }
+    let payload: SessionStreamPayload = SessionStreamPayload {
+        active: active,
+        status_text: status_text,
+        partial_text: partial_text,
+        queued_count: queued.len().to_i64(),
+    }
+    blood_vibe.json_response(200u16, std.json.encode<SessionStreamPayload>(payload))
 }
 
 priv fn rail_chats_oob(project_id: str, show_archived: bool) -> str needs { sql.Db } fails { sql.Error } {
@@ -383,6 +430,23 @@ priv fn chat(
         return http.Response.status(404u16)
     }
 
+    // While a turn is already streaming, the composer stays unlocked: a new
+    // prompt is queued instead of starting a second, overlapping LLM turn.
+    let existing: Option<blood_vibe.store.SessionStream> = blood_vibe.store.get_session_stream(session.id.clone())?
+    let busy: bool = match existing {
+        .Some(live) => live.active != 0i64,
+        .None => false,
+    }
+    if busy {
+        let _ = blood_vibe.store.enqueue_message(
+            new_id("message-queued", now_ns),
+            session.id.clone(),
+            prompt,
+            now_ms,
+        )?
+        return session_response(session.id.clone())?
+    }
+
     let ts: i64 = now_ms
     record_message(
         new_id("message-user", now_ns),
@@ -394,7 +458,37 @@ priv fn chat(
         ts,
     )?
     let _ = blood_vibe.store.touch_session(session.id.clone(), ts)?
-    run_agent_rounds(session, now_ns, ts)?
+    let _ = blood_vibe.store.start_session_stream(session.id.clone(), "Thinking…", ts)?
+
+    let first: AgentRoundResult = run_agent_rounds(session.clone(), now_ns, ts)?
+    let paused: bool = first.paused
+    let cancelled: bool = first.cancelled
+    // Drain FIFO follow-ups one turn at a time; never start a new turn after a
+    // pause (waiting on approval) or a user cancellation.
+    while !paused && !cancelled {
+        let next: Option<blood_vibe.store.QueuedMessage> = blood_vibe.store.pop_next_queued_message(session.id.clone())?
+        if next is .Some(queued) {
+            ts += 1
+            record_message(
+                new_id("message-user-queued", now_ns + ts),
+                session.id.clone(),
+                "user",
+                queued.content.clone(),
+                "",
+                "",
+                ts,
+            )?
+            let _ = blood_vibe.store.touch_session(session.id.clone(), ts)?
+            let _ = blood_vibe.store.update_session_stream_status(session.id.clone(), "Thinking…", true, ts)?
+            let round: AgentRoundResult = run_agent_rounds(session.clone(), now_ns, ts)?
+            paused = round.paused
+            cancelled = round.cancelled
+        } else {
+            break
+        }
+    }
+    let _ = blood_vibe.store.finish_session_stream(session.id.clone(), ts)?
+    session_response(session.id.clone())?
 }
 
 /// The stable `<runtime>` suffix of the cached system-prompt prefix. Mutable
@@ -428,12 +522,13 @@ pub fn build_runtime_header(
 
 /// Bounded multi-round agent turn shared by new messages and post-approval
 /// continuation. Resolves the model and skills, records each assistant/tool
-/// message, and stops as soon as a tool call needs approval.
+/// message, streams status/tokens into `session_streams`, and stops as soon as
+/// a tool call needs approval or the user cancels.
 priv fn run_agent_rounds(
     session: blood_vibe.store.Session,
     now_ns: i64,
     start_ts: i64,
-) -> http.Response
+) -> AgentRoundResult
     needs { sql.Db, std.sys.Fs, std.sys.Process, http.Client }
     fails { sql.Error }
 {
@@ -449,7 +544,11 @@ priv fn run_agent_rounds(
             "",
             ts + 1,
         )?
-        return session_response(session.id.clone())?
+        return AgentRoundResult {
+            response: session_response(session.id.clone())?,
+            paused: false,
+            cancelled: false,
+        }
     }
     let provider: blood_vibe.store.Provider = selection.provider.clone()
     let model: str = selection.model.clone()
@@ -477,6 +576,7 @@ priv fn run_agent_rounds(
     system_prompt.push("\n\n")
     system_prompt.push(build_runtime_header(project.clone(), session.clone()))
     let paused: bool = false
+    let cancelled: bool = false
     let hit_round_cap: bool = false
     let max_rounds: u64 = 24u64
     let current_session: blood_vibe.store.Session = session.clone()
@@ -496,8 +596,9 @@ priv fn run_agent_rounds(
             session.id.clone(),
             system_prompt.clone(),
         )?
+        let _ = blood_vibe.store.update_session_stream_status(session.id.clone(), "Thinking…", true, ts)?
         let response: blood_vibe.llm.ChatResponse = try {
-            blood_vibe.llm.chat_complete_with_session(
+            blood_vibe.llm.chat_complete_stream(
                 blood_vibe.llm.ProviderConfig {
                     base_url: provider.base_url.clone(),
                     api_key: provider.api_key.clone(),
@@ -506,6 +607,22 @@ priv fn run_agent_rounds(
                 messages,
                 blood_vibe.llm.default_tool_specs(),
                 session.id.clone(),
+                { delta =>
+                    let _ = try {
+                        blood_vibe.store.append_session_stream_text(session.id.clone(), delta.clone(), ts)?
+                    } catch {
+                        _ => 0i64
+                    }
+                    let stop: bool = try {
+                        match blood_vibe.store.get_session_stream(session.id.clone())? {
+                            .Some(live) => live.cancel_requested != 0i64,
+                            .None => false,
+                        }
+                    } catch {
+                        _ => false,
+                    }
+                    !stop
+                },
             )?
         } catch {
             err => {
@@ -518,8 +635,20 @@ priv fn run_agent_rounds(
                     "",
                     ts + 1,
                 )?
-                return session_response(session.id.clone())?
+                return AgentRoundResult {
+                    response: session_response(session.id.clone())?,
+                    paused: false,
+                    cancelled: false,
+                }
             }
+        }
+        match blood_vibe.store.get_session_stream(session.id.clone())? {
+            .Some(live) => {
+                if live.cancel_requested != 0i64 {
+                    cancelled = true
+                }
+            }
+            .None => {}
         }
 
         ts += 1
@@ -532,12 +661,13 @@ priv fn run_agent_rounds(
             "",
             ts,
         )?
-        if response.tool_calls.is_empty() {
+        if cancelled || response.tool_calls.is_empty() {
             break
         }
 
         paused = false
         for call in response.tool_calls.clone() {
+            let _ = blood_vibe.store.update_session_stream_status(session.id.clone(), "Running ${call.name}…", true, ts)?
             let outcome: blood_vibe.agent.ToolOutcome = blood_vibe.agent.dispatch_tool(
                 current_project.clone(),
                 current_session.clone(),
@@ -615,7 +745,11 @@ priv fn run_agent_rounds(
         }
     }
     let _ = blood_vibe.store.touch_session(session.id.clone(), ts)?
-    session_response(session.id.clone())?
+    AgentRoundResult {
+        response: session_response(session.id.clone())?,
+        paused: paused,
+        cancelled: cancelled,
+    }
 }
 
 /// Resolves an approval and, when it was the last one blocking the session,
@@ -1805,7 +1939,30 @@ priv fn route(
             let query: Map<str, str> = request_query(req)?
             ok_html(blood_vibe.ui.render_attach_file_modal(form_value(query, "project_id"))?)
         }
-        STOP_SESSION => session_response(req.param(0u64) ?? "")?,
+        STOP_SESSION => {
+            let session_id: str = req.param(0u64) ?? ""
+            let _ = blood_vibe.store.request_session_stream_cancel(session_id.clone(), now_ms)?
+            session_response(session_id)?
+        }
+        SESSION_STREAM_STATUS => session_stream_json(req.param(0u64) ?? "")?,
+        ENQUEUE_MESSAGE => {
+            let session_id: str = req.param(0u64) ?? ""
+            let form: Map<str, str> = request_form(req)?
+            let prompt: str = form_value(form, "prompt")
+            let _ = blood_vibe.store.enqueue_message(
+                new_id("message-queued", now_ns),
+                session_id.clone(),
+                prompt,
+                now_ms,
+            )?
+            ok_html(blood_vibe.ui.render_queued_tray(session_id.clone())?)
+        }
+        DELETE_QUEUED_MESSAGE => {
+            let session_id: str = req.param(0u64) ?? ""
+            let qid: str = req.param(1u64) ?? ""
+            let _ = blood_vibe.store.delete_queued_message(qid)?
+            ok_html(blood_vibe.ui.render_queued_tray(session_id.clone())?)
+        }
         GENERAL_CHAT => {
             let sessions: Vec<blood_vibe.store.Session> = blood_vibe.store.list_sessions()?
             if sessions.is_empty() {
@@ -1892,6 +2049,9 @@ priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
         b.add(http.Method.Post, "/workflows/{id}/cancel", WORKFLOW_CANCEL)?
         b.add(http.Method.Get, "/files/attach", ATTACH_FILE)?
         b.add(http.Method.Post, "/sessions/{id}/stop", STOP_SESSION)?
+        b.add(http.Method.Get, "/sessions/{id}/stream", SESSION_STREAM_STATUS)?
+        b.add(http.Method.Post, "/sessions/{id}/queue", ENQUEUE_MESSAGE)?
+        b.add(http.Method.Post, "/sessions/{id}/queue/{qid}/delete", DELETE_QUEUED_MESSAGE)?
         b.add(http.Method.Post, "/chat", GENERAL_CHAT)?
         b.add(http.Method.Post, "/chat/stop", STOP_GENERAL_CHAT)?
         b.add(http.Method.Post, "/api/bug-report", BUG_REPORT)?

@@ -1330,6 +1330,29 @@ priv fn workflow_stage_label(name: str) -> str {
     }
 }
 
+/// Renders the FIFO follow-up tray shown directly above the composer. It is
+/// re-rendered (HTMX outerHTML swap) whenever a message is queued or removed.
+pub fn render_queued_tray(session_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let queued: Vec<blood_vibe.store.QueuedMessage> = blood_vibe.store.list_queued_messages(session_id)?
+    let safe_id: str = blood_vibe.escape_html(session_id)
+    let out: str = "<div id=\"queued-messages-tray\" class=\"queued-tray\">"
+    if queued.is_empty() {
+        out.push("")
+    } else {
+        for item in queued {
+            let safe_qid: str = blood_vibe.escape_html(item.id)
+            let safe_content: str = blood_vibe.escape_html(item.content)
+            out.push("<div class=\"queued-item\">")
+            out.push("<span class=\"queued-badge\">Queued</span>")
+            out.push("<span class=\"queued-text\">${safe_content}</span>")
+            out.push("<button type=\"button\" class=\"queued-remove\" aria-label=\"Remove queued message\" hx-post=\"/sessions/${safe_id}/queue/${safe_qid}/delete\" hx-target=\"#queued-messages-tray\" hx-swap=\"outerHTML\">Remove</button>")
+            out.push("</div>")
+        }
+    }
+    out.push("</div>")
+    out
+}
+
 pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql.Error } {
     let found: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id)?
     let session: blood_vibe.store.Session = match found {
@@ -1354,6 +1377,22 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
     let messages: Vec<blood_vibe.store.Message> = blood_vibe.store.list_messages_by_session(session.id)?
     let approvals: Vec<blood_vibe.store.PendingApproval> = blood_vibe.store.list_pending_approvals_by_session(session.id)?
     let active_runs: Vec<blood_vibe.store.WorkflowRun> = blood_vibe.store.list_workflow_runs_by_session(session.id)?
+    let stream_state: Option<blood_vibe.store.SessionStream> = blood_vibe.store.get_session_stream(session.id.clone())?
+    let stream_active: bool = match stream_state {
+        .Some(live) => live.active != 0i64,
+        .None => false,
+    }
+    let stream_status: str = match stream_state {
+        .Some(live) => live.status_text.clone(),
+        .None => "Thinking…".clone(),
+    }
+    let stream_partial: str = match stream_state {
+        .Some(live) => live.partial_text.clone(),
+        .None => "".clone(),
+    }
+    let stream_display: str = if stream_active { "" } else { "display:none" }
+    let safe_stream_status: str = blood_vibe.escape_html(stream_status)
+    let stream_body: str = render_markdown_html(stream_partial)
 
     let branch_icon: str = blood_vibe.icon_sized("branch", 16u64)
     let folder_icon: str = blood_vibe.icon("folder")
@@ -1501,9 +1540,16 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
         }
         out.push("<span class=\"wf-stepper-chevron\">${chevron_icon}</span></button>")
     }
+    out.push("<div id=\"live-stream-bubble\" class=\"message message-assistant stream-bubble\" data-session-id=\"${safe_id}\" data-stream-url=\"/sessions/${safe_id}/stream\" style=\"${stream_display}\">")
+    out.push("<div class=\"assistant-row\">${small_brand}<div class=\"assistant-content\"><div class=\"assistant-header\"><span class=\"assistant-name\">blood-vibe</span><span class=\"assistant-role\">Assistant</span></div>")
+    out.push("<div class=\"stream-status\"><span class=\"stream-status-dot\"></span><span id=\"live-stream-status\">${safe_stream_status}</span></div>")
+    out.push("<div id=\"live-stream-output\" class=\"assistant-prose md-prose\">${stream_body}</div>")
+    out.push("<div class=\"stream-actions\"><button type=\"button\" class=\"button button-secondary stream-stop-button\" hx-post=\"/sessions/${safe_id}/stop\" hx-swap=\"none\">${stop_icon}<span>Stop</span></button></div>")
+    out.push("</div></div></div>")
     out.push("</div>")
     out.push("</section>")
 
+    out.push(render_queued_tray(session.id.clone())?)
     out.push("<form class=\"composer\" hx-post=\"/sessions/${safe_id}/chat\" hx-target=\"#center-stage\" hx-swap=\"innerHTML\" hx-disabled-elt=\"find button[type='submit'], find textarea\" hx-on::before-request=\"bvOptimisticSend(this)\">")
     out.push("<div class=\"composer-inner\"><div class=\"composer-box\">")
     out.push("<textarea class=\"composer-input\" name=\"prompt\" aria-label=\"Message\" placeholder=\"Ask anything or describe a change…\" onkeydown=\"if(event.key==='Enter'&amp;&amp;!event.shiftKey&amp;&amp;!event.isComposing){event.preventDefault();if(this.value.trim()){htmx.trigger(this.form,'submit');}}\"></textarea>")
