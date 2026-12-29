@@ -5,9 +5,9 @@ namespace blood_vibe
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args: Vec<str> = std.os.args()
-        if args.len() >= 2u64 && args[1] == "--worker" {
-            let worker_db: str = if args.len() >= 3u64 && !args[2].is_empty() {
-                args[2].clone()
+        if !args.is_empty() && args[0] == "--worker" {
+            let worker_db: str = if args.len() >= 2u64 && !args[1].is_empty() {
+                args[1].clone()
             } else {
                 std.sys.Env.var("BLOOD_VIBE_DB") ?? "blood-vibe.db"
             }
@@ -46,9 +46,16 @@ pub fn main() -> u8 {
         // Launch the self-contained `--worker` subprocess in the same cgroup so
         // `POST /sessions/{id}/chat` returns immediately while the worker streams
         // live thinking traces + assistant tokens into SQLite WAL mode.
-        let worker_started: bool = if !args.is_empty() {
+        let self_bin: str = std.sys.Env.var("BLOOD_VIBE_BIN") ?? (if std.sys.Fs.exists("/proc/self/exe") ?? false {
+            "/proc/self/exe"
+        } else if std.sys.Fs.exists("./blood-vibe.exe") ?? false {
+            "./blood-vibe.exe"
+        } else {
+            "./blood-vibe"
+        })
+        let worker_started: bool = if !self_bin.is_empty() {
             try {
-                let cmd: std.sys.Command = std.sys.command(args[0].clone())
+                let cmd: std.sys.Command = std.sys.command(self_bin)
                 std.sys.arg(mut cmd, "--worker")
                 std.sys.arg(mut cmd, db_path.clone())
                 let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
