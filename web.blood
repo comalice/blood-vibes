@@ -643,12 +643,15 @@ pub fn render_shell(
             if (!bubble) return;
             if (bubble.parentNode) bubble.parentNode.appendChild(bubble);
             bubble.setAttribute('data-session-id', sessionId);
+            bubble.setAttribute('data-active', '1');
             bubble.setAttribute('data-stream-url', '/sessions/' + encodeURIComponent(sessionId) + '/stream');
             bubble.style.display = '';
             var statusEl = document.getElementById('live-stream-status');
             if (statusEl) statusEl.textContent = status || 'Thinking…';
             var out = document.getElementById('live-stream-output');
             if (out) out.innerHTML = '';
+            var reasonWrap = document.getElementById('live-stream-reasoning-wrap');
+            if (reasonWrap) reasonWrap.style.display = 'none';
         }
         function bvStopStreamPoll() {
             window.bvStreamPollActive = false;
@@ -657,9 +660,13 @@ pub fn render_shell(
                 window.bvStreamPollTimer = null;
             }
         }
+        // One in-flight 150ms poll: reads the live reasoning trace and content
+        // tokens while the background worker streams, then reloads the finished
+        // session exactly once when the turn ends.
         function bvStartStreamPoll(sessionId) {
             bvStopStreamPoll();
             window.bvStreamPollActive = true;
+            window.bvStreamingSessionId = sessionId;
             var url = '/sessions/' + encodeURIComponent(sessionId) + '/stream';
             function pollOnce() {
                 if (!window.bvStreamPollActive) return;
@@ -667,6 +674,13 @@ pub fn render_shell(
                     if (!window.bvStreamPollActive || !data) return;
                     var statusEl = document.getElementById('live-stream-status');
                     if (statusEl && typeof data.status_text === 'string' && data.status_text) statusEl.textContent = data.status_text;
+                    var reasonWrap = document.getElementById('live-stream-reasoning-wrap');
+                    var reasonEl = document.getElementById('live-stream-reasoning');
+                    if (reasonEl && reasonWrap && typeof data.reasoning_text === 'string' && data.reasoning_text) {
+                        reasonWrap.style.display = '';
+                        reasonEl.textContent = data.reasoning_text;
+                        reasonEl.scrollTop = reasonEl.scrollHeight;
+                    }
                     var out = document.getElementById('live-stream-output');
                     if (out && typeof data.partial_text === 'string' && data.partial_text) {
                         if (window.marked && typeof window.marked.parse === 'function') {
@@ -674,18 +688,20 @@ pub fn render_shell(
                         } else {
                             out.textContent = data.partial_text;
                         }
-                        bvScrollChatBottom();
                     }
-                    if (window.bvStreamPollActive) {
-                        window.bvStreamPollTimer = setTimeout(pollOnce, 250);
+                    bvScrollChatBottom();
+                    if (data.active) {
+                        if (window.bvStreamPollActive) window.bvStreamPollTimer = setTimeout(pollOnce, 150);
+                    } else {
+                        bvStopStreamPoll();
+                        window.bvStreamingSessionId = '';
+                        htmx.ajax('GET', '/sessions/' + encodeURIComponent(sessionId), '#center-stage');
                     }
                 }).catch(function() {
-                    if (window.bvStreamPollActive) {
-                        window.bvStreamPollTimer = setTimeout(pollOnce, 500);
-                    }
+                    if (window.bvStreamPollActive) window.bvStreamPollTimer = setTimeout(pollOnce, 500);
                 });
             }
-            window.bvStreamPollTimer = setTimeout(pollOnce, 250);
+            window.bvStreamPollTimer = setTimeout(pollOnce, 150);
         }
         function bvFinishStream() {
             bvStopStreamPoll();
@@ -758,8 +774,8 @@ pub fn render_shell(
             }).then(function(r) {
                 return r.text().then(function(html) { return { ok: r.ok, status: r.status, html: html }; });
             }).then(function(res) {
-                bvFinishStream();
                 if (!res.ok) {
+                    bvFinishStream();
                     var msg = (res.html || '').replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim();
                     bvShowNotice(msg || ('Request failed (HTTP ' + res.status + ').'), true);
                     return;
@@ -770,6 +786,15 @@ pub fn render_shell(
                     if (window.htmx) htmx.process(stage);
                     bvRenderMarkdown(stage);
                     bvScrollChatBottom();
+                }
+                // The POST now returns before the turn finishes; the 150ms poll
+                // keeps rendering reasoning/content. Only stop if the immediate
+                // response already shows a finished (inactive) stream bubble.
+                var bubble = document.getElementById('live-stream-bubble');
+                if (bubble && bubble.style.display !== 'none' && bubble.getAttribute('data-active') === '1') {
+                    if (sessionId && window.bvStreamingSessionId !== sessionId) bvStartStreamPoll(sessionId);
+                } else {
+                    bvFinishStream();
                 }
             }).catch(function(err) {
                 bvFinishStream();
@@ -1193,7 +1218,17 @@ pub fn render_shell(
             var empty = scope.querySelector('.attach-empty');
             if (empty) empty.style.display = shown === 0 ? '' : 'none';
         }
-        document.addEventListener('DOMContentLoaded', function() { bvInitTheme(); bvInitRailResizer(); bvCaptureActiveSession(); bvScrollChatBottom(); window.bvStreamingSessionId = window.bvStreamingSessionId || ''; });
+        // Refresh, back/forward or an HTMX swap must not orphan a live turn:
+        // reconnect to the stream whenever the rendered bubble is active.
+        function bvReconnectActiveStream() {
+            var bubble = document.getElementById('live-stream-bubble');
+            if (bubble && bubble.style.display !== 'none' && bubble.getAttribute('data-active') === '1') {
+                var sid = bubble.getAttribute('data-session-id') || '';
+                if (sid) { bvStartStreamPoll(sid); return; }
+            }
+            if (window.bvStreamingSessionId) bvFinishStream();
+        }
+        document.addEventListener('DOMContentLoaded', function() { bvInitTheme(); bvInitRailResizer(); bvCaptureActiveSession(); bvScrollChatBottom(); window.bvStreamingSessionId = window.bvStreamingSessionId || ''; bvReconnectActiveStream(); });
         document.body.addEventListener('htmx:afterSwap', function(e) {
             if (!e.detail || !e.detail.target) return;
             var target = e.detail.target;
@@ -1213,7 +1248,7 @@ pub fn render_shell(
                 if (context) bvSyncProjectContext(context.getAttribute('data-stage-project-id') || '');
                 bvCaptureActiveSession();
                 bvScrollChatBottom();
-                if (window.bvStreamingSessionId) bvFinishStream();
+                bvReconnectActiveStream();
             }
             if (target.id === 'chat-stream') bvScrollChatBottom();
             if (target.id === 'project-context') bvSyncProjectContext(target.getAttribute('data-project-id') || '');

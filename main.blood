@@ -1,8 +1,35 @@
 namespace blood_vibe
 
-/// Run the single-binary blood-vibe HTTP server.
+/// Run the single-binary blood-vibe HTTP server (or its `--worker <db_path>`
+/// background streaming agent subprocess).
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        if args.len() >= 2u64 && args[1] == "--worker" {
+            let worker_db: str = if args.len() >= 3u64 && !args[2].is_empty() {
+                args[2].clone()
+            } else {
+                std.sys.Env.var("BLOOD_VIBE_DB") ?? "blood-vibe.db"
+            }
+            return try {
+                provide {
+                    std.tasks.PoolTasks,
+                    http.DnsLookup,
+                    http.Client.Live,
+                    sql.sqlite.Open(worker_db, sql.sqlite.OpenOptions {}),
+                } {
+                    let _ = try { blood_vibe.store.init_schema()? } catch { _ => () }
+                    blood_vibe.server.run_worker_poll_loop()
+                    0u8
+                }
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("blood-vibe worker database open: ${err}")
+                    1u8
+                }
+            }
+        }
+
         let port_text: str = std.sys.Env.var("BLOOD_VIBE_PORT") ?? "7878"
         let parsed_port: u64 = std.num.parse_u64(port_text.trim()) ?? 7878u64
         let port: u16 = if parsed_port == 0u64 || parsed_port > 65_535u64 {
@@ -16,45 +43,81 @@ pub fn main() -> u8 {
         let github_token: str = std.sys.Env.var("BLOOD_VIBE_GITHUB_TOKEN") ?? ""
         let telemetry_url: str = std.sys.Env.var("BLOOD_VIBE_TELEMETRY_URL") ?? ""
 
+        // Launch the self-contained `--worker` subprocess in the same cgroup so
+        // `POST /sessions/{id}/chat` returns immediately while the worker streams
+        // live thinking traces + assistant tokens into SQLite WAL mode.
+        let worker_started: bool = if !args.is_empty() {
+            try {
+                let cmd: std.sys.Command = std.sys.command(args[0].clone())
+                std.sys.arg(mut cmd, "--worker")
+                std.sys.arg(mut cmd, db_path.clone())
+                let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+                    stdin: std.sys.StdinMode.Null,
+                    stdout: std.sys.Stream.Inherit,
+                    stderr: std.sys.Stream.Inherit,
+                    own_group: false,
+                    reset_sigpipe: true,
+                    detached: false,
+                }
+                let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+                match std.sys.IoChild.detach(move child) {
+                    .Ok(_) => true,
+                    .Err(std.sys.IoDetachError { child: c, error }) => {
+                        std.sys.Stdio.eprintln("blood-vibe worker detach warning: ${error}")
+                        let _ = std.sys.IoChild.abort(move c)
+                        false
+                    },
+                }
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("blood-vibe worker spawn warning: ${err}")
+                    false
+                }
+            }
+        } else {
+            false
+        }
+
         try {
             provide {
-            std.tasks.PoolTasks,
-            http.DnsLookup,
-            http.Client.Live,
-            sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}),
-            blood_vibe.server.AppConfigured(build_env, github_repo, github_token, telemetry_url),
-        } {
-            try {
-                blood_vibe.store.init_schema()?
-                blood_vibe.server.ensure_upstream_models_seeded(std.time.wall_ns() / 1_000_000i64)?
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("blood-vibe database: ${err}")
-                    return 1u8
+                std.tasks.PoolTasks,
+                http.DnsLookup,
+                http.Client.Live,
+                sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}),
+                blood_vibe.server.AppConfiguredAsync(build_env, github_repo, github_token, telemetry_url),
+            } {
+                try {
+                    blood_vibe.store.init_schema()?
+                    blood_vibe.server.ensure_upstream_models_seeded(std.time.wall_ns() / 1_000_000i64)?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("blood-vibe database: ${err}")
+                        return 1u8
+                    }
+                }
+                let mode_label: str = if worker_started { " (async streaming worker active)" } else { "" }
+                try {
+                    std.sys.Stdio.write_out("blood-vibe listening on http://127.0.0.1:${port}${mode_label}\n")?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("blood-vibe stdout: ${err}")
+                        return 1u8
+                    }
+                }
+                try {
+                    http.serve(port)?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("blood-vibe server: I/O error")
+                        1u8
+                    }
+                    err => {
+                        std.sys.Stdio.eprintln("blood-vibe server: ${err}")
+                        1u8
+                    }
                 }
             }
-            try {
-                std.sys.Stdio.write_out("blood-vibe listening on http://127.0.0.1:${port}\n")?
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("blood-vibe stdout: ${err}")
-                    return 1u8
-                }
-            }
-            try {
-                http.serve(port)?
-                0u8
-            } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("blood-vibe server: I/O error")
-                    1u8
-                }
-                err => {
-                    std.sys.Stdio.eprintln("blood-vibe server: ${err}")
-                    1u8
-                }
-            }
-        }
         } catch {
             err => {
                 std.sys.Stdio.eprintln("blood-vibe database open: ${err}")

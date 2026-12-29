@@ -347,6 +347,8 @@ priv struct StreamToolCallDelta {
 priv struct StreamDelta {
     role: str = ""
     content: Option<str> = Option<str>.None
+    reasoning: Option<str> = Option<str>.None
+    reasoning_content: Option<str> = Option<str>.None
     tool_calls: Vec<StreamToolCallDelta> = []
 }
 
@@ -639,9 +641,10 @@ priv fn stream_accumulate_tool_call(mut tools: Vec<StreamToolCall>, delta: Strea
     }) ?? ()
 }
 
-/// Folds one decoded chunk into `acc`, forwarding each non-empty text delta to
-/// `on_delta`. Returns `false` when the caller asked to cancel.
-priv fn stream_accumulate_chunk(mut acc: StreamAccumulator, chunk: StreamChunk, on_delta: |str| -> bool) -> bool {
+/// Folds one decoded chunk into `acc`, forwarding each non-empty delta to
+/// `on_event` as `("reasoning", delta)` or `("content", delta)`. Returns
+/// `false` when the caller asked to cancel.
+priv fn stream_accumulate_chunk(mut acc: StreamAccumulator, chunk: StreamChunk, on_event: |str, str| -> bool) -> bool {
     if chunk.usage is .Some(usage) {
         acc.prompt_tokens = usage.prompt_tokens
         acc.completion_tokens = usage.completion_tokens
@@ -654,10 +657,22 @@ priv fn stream_accumulate_chunk(mut acc: StreamAccumulator, chunk: StreamChunk, 
         if choice.finish_reason is .Some(reason) {
             acc.finish_reason = reason.clone()
         }
+        if choice.delta.reasoning is .Some(text) {
+            if !text.is_empty() && !on_event("reasoning", text) {
+                keep = false
+                break
+            }
+        }
+        if choice.delta.reasoning_content is .Some(text) {
+            if !text.is_empty() && !on_event("reasoning", text) {
+                keep = false
+                break
+            }
+        }
         if choice.delta.content is .Some(text) {
             if !text.is_empty() {
                 std.text.push(mut acc.content, text)
-                if !on_delta(text) {
+                if !on_event("content", text) {
                     keep = false
                     break
                 }
@@ -675,7 +690,7 @@ priv fn stream_accumulate_chunk(mut acc: StreamAccumulator, chunk: StreamChunk, 
 priv fn stream_handle_event(
     event: http.SseEvent,
     mut acc: StreamAccumulator,
-    on_delta: |str| -> bool,
+    on_event: |str, str| -> bool,
 ) -> bool fails { LlmError } {
     let data: str = event.data.trim()
     if data.is_empty() {
@@ -689,7 +704,7 @@ priv fn stream_handle_event(
     } catch {
         _ => fail LlmError.BadResponse("stream chunk is not a Chat Completions chunk"),
     }
-    stream_accumulate_chunk(mut acc, chunk, on_delta)
+    stream_accumulate_chunk(mut acc, chunk, on_event)
 }
 
 /// Turns the assembled stream state into the same [[ChatResponse]] a buffered
@@ -739,13 +754,13 @@ priv fn stream_response_from(move acc: StreamAccumulator) -> ChatResponse {
 /// [[parse_chat_response_json]], and its whole content is delivered to
 /// `on_delta` once. Returning `false` from `on_delta` stops the read early and
 /// returns the text assembled so far.
-pub fn chat_complete_stream(
+pub fn chat_complete_stream_events(
     provider: ProviderConfig,
     model: str,
     messages: Vec<ChatMsg>,
     tools: Vec<ToolSpec>,
     session_id: str,
-    on_delta: |str| -> bool,
+    on_event: |str, str| -> bool,
 ) -> ChatResponse needs { http.Client } fails { LlmError } {
     let request: http.ClientRequest = chat_stream_request(provider, model, messages, tools, session_id)?
     let opened: http.OpenedResponse = try {
@@ -766,7 +781,7 @@ pub fn chat_complete_stream(
         let payload: str = chat_read_all_text(mut body)?
         let response: ChatResponse = parse_chat_response_json(payload)?
         if !response.content.is_empty() {
-            let _ = on_delta(response.content.clone())
+            let _ = on_event("content", response.content.clone())
         }
         return response
     }
@@ -789,7 +804,7 @@ pub fn chat_complete_stream(
                 _ => fail LlmError.BadResponse("malformed SSE stream"),
             }
             let .Some(event) = next else { break }
-            if !stream_handle_event(event, mut acc, on_delta)? {
+            if !stream_handle_event(event, mut acc, on_event)? {
                 cancelled = true
                 break
             }
@@ -799,6 +814,27 @@ pub fn chat_complete_stream(
         }
     }
     stream_response_from(move acc)
+}
+
+/// Content-only streaming wrapper kept for existing callers: forwards every
+/// content delta to `on_delta` and ignores reasoning/thinking deltas, which
+/// [[chat_complete_stream_events]] surfaces with the `"reasoning"` kind.
+pub fn chat_complete_stream(
+    provider: ProviderConfig,
+    model: str,
+    messages: Vec<ChatMsg>,
+    tools: Vec<ToolSpec>,
+    session_id: str,
+    on_delta: |str| -> bool,
+) -> ChatResponse needs { http.Client } fails { LlmError } {
+    chat_complete_stream_events(
+        provider,
+        model,
+        messages,
+        tools,
+        session_id,
+        { kind, delta => if kind == "content" { on_delta(delta) } else { true } },
+    )?
 }
 
 // ---------------------------------------------------------------------------

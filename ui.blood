@@ -1476,8 +1476,15 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
         .Some(live) => live.partial_text.clone(),
         .None => "".clone(),
     }
+    let stream_reasoning: str = match stream_state {
+        .Some(live) => live.reasoning_text.clone(),
+        .None => "".clone(),
+    }
     let stream_display: str = if stream_active { "" } else { "display:none" }
+    let stream_active_flag: str = if stream_active { "1" } else { "0" }
+    let stream_reasoning_display: str = if stream_reasoning.is_empty() { "display:none" } else { "" }
     let safe_stream_status: str = blood_vibe.escape_html(stream_status)
+    let safe_stream_reasoning: str = blood_vibe.escape_html(stream_reasoning)
     let stream_body: str = render_markdown_html(stream_partial)
 
     let branch_icon: str = blood_vibe.icon_sized("branch", 16u64)
@@ -1627,9 +1634,10 @@ pub fn render_session_stage(session_id: str) -> str needs { sql.Db } fails { sql
         }
         out.push("<span class=\"wf-stepper-chevron\">${chevron_icon}</span></button>")
     }
-    out.push("<div id=\"live-stream-bubble\" class=\"message message-assistant stream-bubble\" data-session-id=\"${safe_id}\" data-stream-url=\"/sessions/${safe_id}/stream\" style=\"${stream_display}\">")
+    out.push("<div id=\"live-stream-bubble\" class=\"message message-assistant stream-bubble\" data-session-id=\"${safe_id}\" data-active=\"${stream_active_flag}\" data-stream-url=\"/sessions/${safe_id}/stream\" style=\"${stream_display}\">")
     out.push("<div class=\"assistant-row\">${small_brand}<div class=\"assistant-content\"><div class=\"assistant-header\"><span class=\"assistant-name\">blood-vibe</span><span class=\"assistant-role\">Assistant</span></div>")
     out.push("<div class=\"stream-status\"><span class=\"stream-status-dot\"></span><span id=\"live-stream-status\">${safe_stream_status}</span></div>")
+    out.push("<details id=\"live-stream-reasoning-wrap\" class=\"stream-reasoning\" open style=\"${stream_reasoning_display}\"><summary class=\"stream-reasoning-summary\">Thinking trace</summary><pre id=\"live-stream-reasoning\" class=\"stream-reasoning-body\">${safe_stream_reasoning}</pre></details>")
     out.push("<div id=\"live-stream-output\" class=\"assistant-prose md-prose\">${stream_body}</div>")
     out.push("<div class=\"stream-actions\"><button type=\"button\" class=\"button button-secondary stream-stop-button\" onclick=\"bvStopActiveStream('${safe_id}')\">${stop_icon}<span>Stop</span></button></div>")
     out.push("</div></div></div>")

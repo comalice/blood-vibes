@@ -91,6 +91,7 @@ priv struct StoredToolCall {
 priv struct SessionStreamPayload {
     active: bool
     status_text: str
+    reasoning_text: str
     partial_text: str
     queued_count: i64
 }
@@ -245,9 +246,14 @@ priv fn session_stream_json(session_id: str) -> http.Response needs { sql.Db } f
         .Some(live) => live.partial_text.clone(),
         .None => "".clone(),
     }
+    let reasoning_text: str = match stream {
+        .Some(live) => live.reasoning_text.clone(),
+        .None => "".clone(),
+    }
     let payload: SessionStreamPayload = SessionStreamPayload {
         active: active,
         status_text: status_text,
+        reasoning_text: reasoning_text,
         partial_text: partial_text,
         queued_count: queued.len().to_i64(),
     }
@@ -421,6 +427,7 @@ priv fn chat(
     session_id: str,
     now_ns: i64,
     now_ms: i64,
+    async_worker: bool,
 ) -> http.Response
     needs { sql.Db, std.sys.Fs, std.sys.Process, http.Client }
     fails { sql.Error, blood_vibe.llm.LlmError, std.Malformed }
@@ -462,35 +469,62 @@ priv fn chat(
     let _ = blood_vibe.store.touch_session(session.id.clone(), ts)?
     let _ = blood_vibe.store.start_session_stream(session.id.clone(), "Thinking…", ts)?
 
-    let first: AgentRoundResult = run_agent_rounds(session.clone(), now_ns, ts)?
-    let paused: bool = first.paused
-    let cancelled: bool = first.cancelled
-    // Drain FIFO follow-ups one turn at a time; never start a new turn after a
-    // pause (waiting on approval) or a user cancellation.
-    while !paused && !cancelled {
-        let next: Option<blood_vibe.store.QueuedMessage> = blood_vibe.store.pop_next_queued_message(session.id.clone())?
-        if next is .Some(queued) {
-            ts += 1
-            record_message(
-                new_id("message-user-queued", now_ns + ts),
-                session.id.clone(),
-                "user",
-                queued.content.clone(),
-                "",
-                "",
-                ts,
-            )?
-            let _ = blood_vibe.store.touch_session(session.id.clone(), ts)?
-            let _ = blood_vibe.store.update_session_stream_status(session.id.clone(), "Thinking…", true, ts)?
-            let round: AgentRoundResult = run_agent_rounds(session.clone(), now_ns, ts)?
-            paused = round.paused
-            cancelled = round.cancelled
-        } else {
-            break
-        }
+    // When running with the dedicated `--worker` subprocess, return at once:
+    // the worker claims `session_streams.active = 1` in SQLite WAL mode and
+    // streams reasoning + content tokens while the HTTP reactor stays 100% free.
+    // Unit tests pass `async_worker = false` so turns run inline deterministically.
+    if !async_worker {
+        run_session_background_turn(session.id.clone(), now_ns)
     }
-    let _ = blood_vibe.store.finish_session_stream(session.id.clone(), ts)?
     session_response(session.id.clone())?
+}
+
+/// Runs one full streaming turn for `session_id`: the bounded agent rounds plus
+/// any queued FIFO follow-ups, then always ends the live stream row. Called by
+/// [[run_agent_worker_loop]] on the background worker thread and inline by
+/// [[chat]] when no worker queue is wired.
+pub fn run_session_background_turn(session_id: str, now_ns: i64) -> ()
+    needs { sql.Db, std.sys.Fs, std.sys.Process, http.Client }
+{
+    let ts: i64 = now_ns / 1_000_000i64
+    let _ = try {
+        let found: Option<blood_vibe.store.Session> = blood_vibe.store.get_session(session_id.clone())?
+        let .Some(session) = found else {
+            return ()
+        }
+        let first: AgentRoundResult = run_agent_rounds(session.clone(), now_ns, ts)?
+        let paused: bool = first.paused
+        let cancelled: bool = first.cancelled
+        // Drain FIFO follow-ups one turn at a time; never start a new turn after
+        // a pause (waiting on approval) or a user cancellation.
+        let drain_ts: i64 = ts
+        while !paused && !cancelled {
+            let next: Option<blood_vibe.store.QueuedMessage> = blood_vibe.store.pop_next_queued_message(session.id.clone())?
+            if next is .Some(queued) {
+                drain_ts += 1
+                record_message(
+                    new_id("message-user-queued", now_ns + drain_ts),
+                    session.id.clone(),
+                    "user",
+                    queued.content.clone(),
+                    "",
+                    "",
+                    drain_ts,
+                )?
+                let _ = blood_vibe.store.touch_session(session.id.clone(), drain_ts)?
+                let _ = blood_vibe.store.update_session_stream_status(session.id.clone(), "Thinking…", true, drain_ts)?
+                let round: AgentRoundResult = run_agent_rounds(session.clone(), now_ns, drain_ts)?
+                paused = round.paused
+                cancelled = round.cancelled
+            } else {
+                break
+            }
+        }
+        0i64
+    } catch {
+        _ => 0i64
+    }
+    let _ = try { blood_vibe.store.finish_session_stream(session_id.clone(), ts)? } catch { _ => 0i64 }
 }
 
 /// The stable `<runtime>` suffix of the cached system-prompt prefix. Mutable
@@ -600,7 +634,7 @@ priv fn run_agent_rounds(
         )?
         let _ = blood_vibe.store.update_session_stream_status(session.id.clone(), "Thinking…", true, ts)?
         let response: blood_vibe.llm.ChatResponse = try {
-            blood_vibe.llm.chat_complete_stream(
+            blood_vibe.llm.chat_complete_stream_events(
                 blood_vibe.llm.ProviderConfig {
                     base_url: provider.base_url.clone(),
                     api_key: provider.api_key.clone(),
@@ -609,9 +643,13 @@ priv fn run_agent_rounds(
                 messages,
                 blood_vibe.llm.default_tool_specs(),
                 session.id.clone(),
-                { delta =>
+                { kind, delta =>
                     let _ = try {
-                        blood_vibe.store.append_session_stream_text(session.id.clone(), delta.clone(), ts)?
+                        if kind == "reasoning" {
+                            blood_vibe.store.append_session_stream_reasoning(session.id.clone(), delta.clone(), ts)?
+                        } else {
+                            blood_vibe.store.append_session_stream_text(session.id.clone(), delta.clone(), ts)?
+                        }
                     } catch {
                         _ => 0i64
                     }
@@ -1472,6 +1510,7 @@ priv fn route(
     github_repo: str,
     github_token: str,
     telemetry_url: str,
+    async_worker: bool,
 ) -> http.Response
     needs { sql.Db, std.sys.Fs, std.sys.Process, http.Client }
     fails { sql.Error, blood_vibe.runs.RunsError, blood_vibe.llm.LlmError, std.Malformed }
@@ -1986,7 +2025,7 @@ priv fn route(
             session_response(session_id)?
         }
         SESSION_AUTOTITLE => autotitle_session(req.param(0u64) ?? "", now_ms)?,
-        SESSION_CHAT => chat(req, req.param(0u64) ?? "", now_ns, now_ms)?,
+        SESSION_CHAT => chat(req, req.param(0u64) ?? "", now_ns, now_ms, async_worker)?,
         APPROVE => resolve_approval_route(req, req.param(0u64) ?? "", true, now_ns, now_ms)?,
         REJECT => resolve_approval_route(req, req.param(0u64) ?? "", false, now_ns, now_ms)?,
         FILE_DRAWER => {
@@ -2065,7 +2104,7 @@ priv fn route(
                 ok_html(blood_vibe.ui.render_welcome_stage())
             } else {
                 let latest: blood_vibe.store.Session = sessions[sessions.len() - 1u64].clone()
-                chat(req, latest.id.clone(), now_ns, now_ms)?
+                chat(req, latest.id.clone(), now_ns, now_ms, async_worker)?
             }
         }
         STOP_GENERAL_CHAT => http.Response.empty(200u16),
@@ -2155,8 +2194,8 @@ priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
         b.add(http.Method.Get, "/api/fs/complete", COMPLETE_FS_DIRS)?
 }
 
-/// Configured live application layer (receives env-derived build metadata once
-/// at startup so HTTP worker threads never touch non-shareable `std.sys.Env`).
+/// Configured live application layer without a background worker queue (used
+/// by synchronous unit tests).
 pub layer AppConfigured(build_env: str, github_repo: str, github_token: str, telemetry_url: str): http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
@@ -2167,7 +2206,34 @@ pub layer AppConfigured(build_env: str, github_repo: str, github_token: str, tel
         let now_ms: i64 = now_ns / 1_000_000i64
         let route_id: u32 = req.route_id()
         try {
-            route(mut req, now_ns, now_ms, build_env.clone(), github_repo.clone(), github_token.clone(), telemetry_url.clone())?
+            route(mut req, now_ns, now_ms, build_env.clone(), github_repo.clone(), github_token.clone(), telemetry_url.clone(), false)?
+        } catch {
+            std.Malformed { .. } => error_response(500u16, "Error: malformed request data"),
+            blood_vibe.runs.RunsError.NotFound(msg) | blood_vibe.runs.RunsError.BadSpec(msg) | blood_vibe.runs.RunsError.BadJson(msg) | blood_vibe.runs.RunsError.Store(msg) | blood_vibe.runs.RunsError.Io(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
+            blood_vibe.llm.LlmError.BadUrl(msg) | blood_vibe.llm.LlmError.Http(msg) | blood_vibe.llm.LlmError.BadResponse(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
+            blood_vibe.llm.LlmError.ApiError(code, msg) => error_response(500u16, "Error: model API ${code}: ${sanitize_report_text(msg)}"),
+            err => {
+                let raw: str = std.text.show(err)
+                let message: str = sanitize_report_text(raw.clone())
+                capture_route_error(route_id, build_env.clone(), telemetry_url.clone(), raw, now_ms)
+                error_response(500u16, "Error: ${message}")
+            },
+        }
+    }
+}
+
+/// Configured live application layer with async `--worker` subprocess execution.
+pub layer AppConfiguredAsync(build_env: str, github_repo: str, github_token: str, telemetry_url: str): http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let now_ns: i64 = std.time.wall_ns()
+        let now_ms: i64 = now_ns / 1_000_000i64
+        let route_id: u32 = req.route_id()
+        try {
+            route(mut req, now_ns, now_ms, build_env.clone(), github_repo.clone(), github_token.clone(), telemetry_url.clone(), true)?
         } catch {
             std.Malformed { .. } => error_response(500u16, "Error: malformed request data"),
             blood_vibe.runs.RunsError.NotFound(msg) | blood_vibe.runs.RunsError.BadSpec(msg) | blood_vibe.runs.RunsError.BadJson(msg) | blood_vibe.runs.RunsError.Store(msg) | blood_vibe.runs.RunsError.Io(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
@@ -2194,7 +2260,7 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
         let now_ms: i64 = now_ns / 1_000_000i64
         let route_id: u32 = req.route_id()
         try {
-            route(mut req, now_ns, now_ms, "dev", blood_vibe.DEFAULT_GITHUB_REPO, "", "")?
+            route(mut req, now_ns, now_ms, "dev", blood_vibe.DEFAULT_GITHUB_REPO, "", "", false)?
         } catch {
             std.Malformed { .. } => error_response(500u16, "Error: malformed request data"),
             blood_vibe.runs.RunsError.NotFound(msg) | blood_vibe.runs.RunsError.BadSpec(msg) | blood_vibe.runs.RunsError.BadJson(msg) | blood_vibe.runs.RunsError.Store(msg) | blood_vibe.runs.RunsError.Io(msg) => error_response(500u16, "Error: ${sanitize_report_text(msg)}"),
@@ -2206,6 +2272,31 @@ pub layer App: http.App needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clo
                 capture_route_error(route_id, "dev".clone(), "".clone(), raw, now_ms)
                 error_response(500u16, "Error: ${message}")
             },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background agent worker
+// ---------------------------------------------------------------------------
+
+/// Background `--worker` loop: polls SQLite WAL `session_streams` for active
+/// turns, streams reasoning + content tokens live, drains queued messages, and
+/// finishes the stream row while the HTTP server process stays 100% responsive.
+pub fn run_worker_poll_loop() -> ()
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client }
+{
+    let running: bool = true
+    while running {
+        let next: Option<str> = try {
+            blood_vibe.store.next_active_stream_session()?
+        } catch {
+            _ => .None,
+        }
+        if next is .Some(session_id) {
+            run_session_background_turn(session_id, std.time.wall_ns())
+        } else {
+            std.time.sleep(std.time.millis(60i64))
         }
     }
 }

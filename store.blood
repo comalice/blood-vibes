@@ -195,6 +195,7 @@ pub struct SessionStream {
     pub session_id: str
     pub active: i64
     pub status_text: str
+    pub reasoning_text: str
     pub partial_text: str
     pub cancel_requested: i64
     pub updated_at: i64
@@ -220,6 +221,9 @@ pub struct ErrorEvent {
 /// Create every table and index. Safe to call more than once.
 pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("""
+        PRAGMA journal_mode=WAL;
+        PRAGMA busy_timeout=5000;
+
         CREATE TABLE IF NOT EXISTS providers (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL DEFAULT '',
@@ -275,6 +279,7 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
             session_id TEXT PRIMARY KEY,
             active INTEGER NOT NULL DEFAULT 0,
             status_text TEXT NOT NULL DEFAULT '',
+            reasoning_text TEXT NOT NULL DEFAULT '',
             partial_text TEXT NOT NULL DEFAULT '',
             cancel_requested INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL DEFAULT 0
@@ -406,6 +411,11 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     """)?
     try {
         let _ = sql.exec("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0", [])?
+    } catch {
+        _ => ()
+    }
+    try {
+        let _ = sql.exec("ALTER TABLE session_streams ADD COLUMN reasoning_text TEXT NOT NULL DEFAULT ''", [])?
     } catch {
         _ => ()
     }
@@ -737,16 +747,17 @@ pub fn delete_queued_message(id: str) -> i64 needs { sql.Db } fails { sql.Error 
 /// text and cancel request from an earlier turn.
 pub fn start_session_stream(session_id: str, status_text: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.exec(
-        "INSERT INTO session_streams(session_id, active, status_text, partial_text, cancel_requested, updated_at) VALUES(?, 1, ?, '', 0, ?) ON CONFLICT(session_id) DO UPDATE SET active = 1, status_text = excluded.status_text, partial_text = '', cancel_requested = 0, updated_at = excluded.updated_at",
+        "INSERT INTO session_streams(session_id, active, status_text, reasoning_text, partial_text, cancel_requested, updated_at) VALUES(?, 1, ?, '', '', 0, ?) ON CONFLICT(session_id) DO UPDATE SET active = 1, status_text = excluded.status_text, reasoning_text = '', partial_text = '', cancel_requested = 0, updated_at = excluded.updated_at",
         [sql.text(session_id), sql.text(status_text), sql.int(now_ms)],
     )?
 }
 
-/// Replaces the status line, optionally discarding the accumulated text.
+/// Replaces the status line; when `reset_text` is true, discards both the
+/// accumulated reasoning trace and content text for the new round.
 pub fn update_session_stream_status(session_id: str, status_text: str, reset_text: bool, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     if reset_text {
         sql.exec(
-            "UPDATE session_streams SET status_text = ?, partial_text = '', updated_at = ? WHERE session_id = ?",
+            "UPDATE session_streams SET status_text = ?, reasoning_text = '', partial_text = '', updated_at = ? WHERE session_id = ?",
             [sql.text(status_text), sql.int(now_ms), sql.text(session_id)],
         )?
     } else {
@@ -757,10 +768,18 @@ pub fn update_session_stream_status(session_id: str, status_text: str, reset_tex
     }
 }
 
-/// Appends one token delta to the stream's accumulated text.
+/// Appends one content token delta to the stream's accumulated text.
 pub fn append_session_stream_text(session_id: str, delta: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.exec(
         "UPDATE session_streams SET partial_text = partial_text || ?, updated_at = ? WHERE session_id = ?",
+        [sql.text(delta), sql.int(now_ms), sql.text(session_id)],
+    )?
+}
+
+/// Appends one reasoning/thinking delta to the stream's accumulated trace.
+pub fn append_session_stream_reasoning(session_id: str, delta: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE session_streams SET reasoning_text = reasoning_text || ?, updated_at = ? WHERE session_id = ?",
         [sql.text(delta), sql.int(now_ms), sql.text(session_id)],
     )?
 }
@@ -776,14 +795,14 @@ pub fn request_session_stream_cancel(session_id: str, now_ms: i64) -> i64 needs 
 /// Ends the streaming turn for `session_id`, clearing every live column.
 pub fn finish_session_stream(session_id: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.exec(
-        "UPDATE session_streams SET active = 0, status_text = '', partial_text = '', cancel_requested = 0, updated_at = ? WHERE session_id = ?",
+        "UPDATE session_streams SET active = 0, status_text = '', reasoning_text = '', partial_text = '', cancel_requested = 0, updated_at = ? WHERE session_id = ?",
         [sql.int(now_ms), sql.text(session_id)],
     )?
 }
 
 pub fn get_session_stream(session_id: str) -> Option<SessionStream> needs { sql.Db } fails { sql.Error } {
     sql.query_opt<SessionStream>(
-        "SELECT session_id, active, status_text, partial_text, cancel_requested, updated_at FROM session_streams WHERE session_id = ?",
+        "SELECT session_id, active, status_text, reasoning_text, partial_text, cancel_requested, updated_at FROM session_streams WHERE session_id = ?",
         [sql.text(session_id)],
     )?
 }
@@ -1336,4 +1355,13 @@ pub fn project_active_counts(project_id: str) -> (i64, i64) needs { sql.Db } fai
         [sql.text(project_id)],
     )?
     (active_jobs, pending + awaiting)
+}
+
+/// Returns the oldest session currently marked active in `session_streams`,
+/// used by the background `--worker` process to claim pending streaming turns.
+pub fn next_active_stream_session() -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>(
+        "SELECT session_id FROM session_streams WHERE active = 1 ORDER BY updated_at ASC LIMIT 1",
+        [],
+    )?
 }
