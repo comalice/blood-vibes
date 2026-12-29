@@ -634,11 +634,14 @@ pub fn render_shell(
             var row = document.createElement('div');
             row.className = 'message message-user optimistic-message';
             row.innerHTML = '<div class="message-user-row"><div class="message-user-copy"><div class="message-role">You</div><div class="message-content">' + bvEscapeHtml(text) + '</div></div></div>';
-            inner.appendChild(row);
+            var bubble = document.getElementById('live-stream-bubble');
+            if (bubble && bubble.parentNode === inner) inner.insertBefore(row, bubble);
+            else inner.appendChild(row);
         }
         function bvShowLiveBubble(sessionId, status) {
             var bubble = document.getElementById('live-stream-bubble');
             if (!bubble) return;
+            if (bubble.parentNode) bubble.parentNode.appendChild(bubble);
             bubble.setAttribute('data-session-id', sessionId);
             bubble.setAttribute('data-stream-url', '/sessions/' + encodeURIComponent(sessionId) + '/stream');
             bubble.style.display = '';

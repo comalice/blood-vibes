@@ -295,7 +295,7 @@
 
     var STYLE_ID = 'bv-bug-report-style';
     var CSS = [
-        '.bvbug-fab{position:fixed;right:14px;bottom:118px;z-index:90;display:inline-flex;align-items:center;gap:6px;',
+        '.bvbug-fab{position:fixed;right:12px;bottom:12px;z-index:90;display:inline-flex;align-items:center;gap:6px;',
         'padding:8px 10px;border-radius:999px;border:1px solid var(--border,#5a6f82);',
         'background:var(--surface-elevated,#202e3a);color:var(--text,#f3f6f8);cursor:pointer;opacity:.6;',
         'font:500 12px/1 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.28);',
