@@ -622,7 +622,9 @@ pub fn render_shell(
             return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
         }
         function bvComposerSessionId(form) {
-            var action = form.getAttribute('hx-post') || form.getAttribute('action') || '';
+            var direct = form ? (form.getAttribute('data-session-id') || '') : '';
+            if (direct) return direct;
+            var action = form ? (form.getAttribute('hx-post') || form.getAttribute('action') || '') : '';
             var parts = action.split('/');
             return parts.length >= 3 ? decodeURIComponent(parts[2]) : '';
         }
@@ -646,36 +648,61 @@ pub fn render_shell(
             if (out) out.innerHTML = '';
         }
         function bvStopStreamPoll() {
+            window.bvStreamPollActive = false;
             if (window.bvStreamPollTimer) {
-                clearInterval(window.bvStreamPollTimer);
+                clearTimeout(window.bvStreamPollTimer);
                 window.bvStreamPollTimer = null;
             }
         }
         function bvStartStreamPoll(sessionId) {
             bvStopStreamPoll();
+            window.bvStreamPollActive = true;
             var url = '/sessions/' + encodeURIComponent(sessionId) + '/stream';
-            window.bvStreamPollTimer = setInterval(function() {
+            function pollOnce() {
+                if (!window.bvStreamPollActive) return;
                 fetch(url, { headers: { 'Accept': 'application/json' } }).then(function(r) { return r.json(); }).then(function(data) {
-                    if (!data) return;
+                    if (!window.bvStreamPollActive || !data) return;
                     var statusEl = document.getElementById('live-stream-status');
-                    if (statusEl && typeof data.status_text === 'string') statusEl.textContent = data.status_text || 'Thinking…';
+                    if (statusEl && typeof data.status_text === 'string' && data.status_text) statusEl.textContent = data.status_text;
                     var out = document.getElementById('live-stream-output');
-                    if (out && typeof data.partial_text === 'string') {
+                    if (out && typeof data.partial_text === 'string' && data.partial_text) {
                         if (window.marked && typeof window.marked.parse === 'function') {
                             out.innerHTML = window.marked.parse(data.partial_text, { gfm: true, breaks: true });
                         } else {
                             out.textContent = data.partial_text;
                         }
+                        bvScrollChatBottom();
                     }
-                    bvScrollChatBottom();
-                }).catch(function() {});
-            }, 120);
+                    if (window.bvStreamPollActive) {
+                        window.bvStreamPollTimer = setTimeout(pollOnce, 250);
+                    }
+                }).catch(function() {
+                    if (window.bvStreamPollActive) {
+                        window.bvStreamPollTimer = setTimeout(pollOnce, 500);
+                    }
+                });
+            }
+            window.bvStreamPollTimer = setTimeout(pollOnce, 250);
         }
         function bvFinishStream() {
             bvStopStreamPoll();
             window.bvStreamingSessionId = '';
+            window.bvChatAbort = null;
             var bubble = document.getElementById('live-stream-bubble');
             if (bubble) bubble.style.display = 'none';
+            var forms = document.querySelectorAll('form.composer');
+            for (var i = 0; i < forms.length; i++) forms[i].classList.remove('htmx-request');
+        }
+        function bvStopActiveStream(sessionId) {
+            var sid = sessionId || window.bvStreamingSessionId || '';
+            if (window.bvChatAbort) {
+                try { window.bvChatAbort.abort(); } catch (e) {}
+            }
+            bvFinishStream();
+            if (sid) {
+                fetch('/sessions/' + encodeURIComponent(sid) + '/stop', { method: 'POST' }).catch(function() {});
+            }
+            bvShowNotice('Response stopped.', false);
         }
         // The composer is the one place a turn starts. While a session streams,
         // a follow-up POSTs to /queue instead of starting a second LLM turn.
@@ -713,25 +740,37 @@ pub fn render_shell(
             window.bvUploads = [];
             bvRenderUploadChips();
             bvShowLiveBubble(sessionId, 'Thinking…');
+            bvScrollChatBottom();
             if (sessionId) {
                 window.bvStreamingSessionId = sessionId;
                 bvStartStreamPoll(sessionId);
             }
+            var controller = typeof AbortController === 'function' ? new AbortController() : null;
+            window.bvChatAbort = controller;
             fetch('/sessions/' + encodeURIComponent(sessionId) + '/chat', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: 'prompt=' + encodeURIComponent(outgoing)
-            }).then(function(r) { return r.text(); }).then(function(html) {
+                body: 'prompt=' + encodeURIComponent(outgoing),
+                signal: controller ? controller.signal : undefined
+            }).then(function(r) {
+                return r.text().then(function(html) { return { ok: r.ok, status: r.status, html: html }; });
+            }).then(function(res) {
                 bvFinishStream();
+                if (!res.ok) {
+                    var msg = (res.html || '').replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim();
+                    bvShowNotice(msg || ('Request failed (HTTP ' + res.status + ').'), true);
+                    return;
+                }
                 var stage = document.getElementById('center-stage');
-                if (stage && html) {
-                    stage.innerHTML = html;
+                if (stage && res.html) {
+                    stage.innerHTML = res.html;
                     if (window.htmx) htmx.process(stage);
                     bvRenderMarkdown(stage);
                     bvScrollChatBottom();
                 }
-            }).catch(function() {
+            }).catch(function(err) {
                 bvFinishStream();
+                if (err && err.name === 'AbortError') return;
                 bvShowNotice('Message failed. Check settings and try again.', true);
             });
         }
@@ -1062,7 +1101,9 @@ pub fn render_shell(
             }
             if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                 e.preventDefault();
-                if (input.value.trim()) htmx.trigger(input.form, 'submit');
+                if (input.value.trim() || (window.bvUploads && window.bvUploads.length)) {
+                    bvSubmitChat(input.form, e);
+                }
             }
         }
         function bvRootPathKeydown(e, input) {

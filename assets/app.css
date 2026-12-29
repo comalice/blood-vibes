@@ -64,14 +64,16 @@ body {
 .app-menubar {
   grid-row: 1;
   grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  display: flex;
   align-items: center;
-  gap: 12px;
+  justify-content: space-between;
+  gap: 10px;
   height: 54px;
   padding: 0 14px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  overflow-y: hidden;
   z-index: 30;
 }
 
@@ -79,6 +81,7 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-shrink: 0;
   min-width: 0;
 }
 
@@ -86,6 +89,7 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex-shrink: 0;
   padding: 0;
   border: 0;
 }
@@ -118,6 +122,7 @@ body {
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .menubar-button {
